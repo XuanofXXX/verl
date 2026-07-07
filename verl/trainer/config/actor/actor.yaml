@@ -111,6 +111,11 @@ kl_loss_coef: 0.001
 # Type of KL divergence loss. Options: "kl"(k1), "abs", "mse"(k2), "low_var_kl"(k3), "full"
 kl_loss_type: low_var_kl
 
+#for espo
+n_clusters: 4
+alpha: 1.0
+vocab_size: 150000
+
 # Number of PPO epochs per batch
 ppo_epochs: 1
 

@@ -517,6 +517,13 @@ class PPOTrainer(ABC):
         # Used for multimodal LLM, could be None
         self.processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
 
+        # ESPO: set actor vocab_size from the real tokenizer vocab size so that the
+        # entropy-based clip range in compute_policy_loss_espo(*) matches the model.
+        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") == "espo":
+            real_vocab_size = self.tokenizer.vocab_size
+            with open_dict(self.config):
+                self.config.actor_rollout_ref.actor.vocab_size = real_vocab_size
+
     def _init_dataloader(self):
         """Initialize train and validate dataloader."""
         self.train_dataset = create_rl_dataset(

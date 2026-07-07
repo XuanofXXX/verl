@@ -627,6 +627,7 @@ def convert_hf_to_mcore(
 
 if __name__ == "__main__":
     args = _init_args()
+    print("start converting")
     convert_hf_to_mcore(
         args.hf_model_path,
         args.output_path,

@@ -33,6 +33,7 @@ from verl.trainer.config import AlgoConfig
 from verl.utils import as_torch_index, group_mean_std
 from verl.utils.import_utils import deprecated
 from verl.workers.config import ActorConfig
+import math
 
 PolicyLossFn = Callable[
     [
@@ -1368,6 +1369,229 @@ def compute_policy_loss_vanilla(
     }
     return pg_loss, pg_metrics
 
+def compute_policy_loss_espo(
+    entropy:torch.Tensor,
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "seq-mean-token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """
+    Compute the clipped policy objective and related metrics for ESPO
+
+    Args:
+        entropy (torch.Tensor):
+            entropy of acytions under the current policy, shape (batch_size, response_length).
+        old_log_prob (torch.Tensor):
+            Log-probabilities of actions under the old policy, shape (batch_size, response_length).
+        log_prob (torch.Tensor):
+            Log-probabilities of actions under the current policy, shape (batch_size, response_length).
+        advantages (torch.Tensor):
+            Advantage estimates for each action, shape (batch_size, response_length).
+        response_mask (torch.Tensor):
+            Mask indicating which tokens to include in the loss, shape (batch_size, response_length).
+        loss_agg_mode (str, optional):
+            Aggregation mode for `agg_loss`. For GSPO, it is recommended to use "seq-mean-token-mean".
+    """
+
+    assert config is not None
+    assert isinstance(config, ActorConfig)
+    alpha=config.alpha if config.alpha is not None else 1.0
+    vocab_size=config.vocab_size if config.vocab_size is not None else 150000
+    
+    # entropy_mark = entropy.mean(dim=1).unsqueeze(1)   #取平均
+    #80/20
+    seq_lengths = torch.sum(response_mask, dim=-1).clamp(min=1)
+    # # sorted_entropy, _ = torch.sort(entropy, dim=1, descending=True)
+    sorted_entropy = [torch.sort(entropy[i, :l], descending=True)[0] for i, l in enumerate(seq_lengths)]
+    # k = int(sorted_entropy.size(1) * 0.2)
+    # k = max(k, 0)  # 避免为0
+    # entropy_mark = sorted_entropy[:, k].unsqueeze(1)
+    entropy_mark=[]
+    for i, l in enumerate(seq_lengths):
+        k = int(l * 0.2)
+        k = max(k, 0)
+        entropy_mark.append(sorted_entropy[i][k].unsqueeze(0))
+    entropy_mark = torch.stack(entropy_mark, dim=0)
+
+    mask_low = (entropy <= entropy_mark).float() * response_mask       # (bs, len)
+    mask_high = (entropy > entropy_mark).float() * response_mask       # (bs, len)
+    entropy_low = entropy * mask_low                 # (bs, len)
+    entropy_high = entropy * mask_high               # (bs, len)
+    low_entropy_lengths = torch.sum(mask_low ,dim=-1).clamp(min=1)
+    high_entropy_lengths = torch.sum(mask_high,dim=-1).clamp(min=1)
+
+    #process importance ratio
+    negative_approx_kl = log_prob - old_log_prob
+    negative_approx_kl_low = torch.sum(negative_approx_kl * mask_low, dim=-1) / low_entropy_lengths
+    log_low_importance_ratio = log_prob - log_prob.detach() + negative_approx_kl_low.detach().unsqueeze(-1)
+    negative_approx_kl_high = torch.sum(negative_approx_kl * mask_high, dim=-1) / high_entropy_lengths
+    log_high_importance_ratio = log_prob - log_prob.detach() + negative_approx_kl_high.detach().unsqueeze(-1)
+    log_seq_importance_ratio = (
+        log_low_importance_ratio * mask_low + log_high_importance_ratio * mask_high
+    ) 
+    log_seq_importance_ratio = torch.clamp(log_seq_importance_ratio, max=10.0) 
+    vocab_coeff = math.log(vocab_size)
+    #process clip range
+    clip_low=alpha/vocab_coeff*torch.sum(entropy_low,dim=-1).unsqueeze(1)/low_entropy_lengths.unsqueeze(1)
+    clip_high=alpha/vocab_coeff*torch.sum(entropy_high,dim=-1).unsqueeze(1)/high_entropy_lengths.unsqueeze(1)
+    # clip_low=alpha/2/vocab_coeff*torch.sum(entropy_low,dim=-1).unsqueeze(1)
+    # clip_high=alpha/2/vocab_coeff*torch.sum(entropy_high,dim=-1).unsqueeze(1)
+    clip=(
+        clip_low * mask_low + clip_high * mask_high
+    ) 
+
+    # finaly exp() to remove log
+    seq_importance_ratio = torch.exp(log_seq_importance_ratio)
+
+    pg_losses1 = -advantages * seq_importance_ratio
+    pg_losses2 = -advantages * torch.clamp(seq_importance_ratio, 1 - clip, 1 + clip)
+    pg_losses = torch.maximum(pg_losses1, pg_losses2)
+
+    # if (seq_importance_ratio > 1.01).any():
+    #     breakpoint()
+    
+    # Apply rollout correction weights if provided
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
+    # for GSPO, we need to aggregate the loss at the sequence level (seq-mean-token-mean)
+    pg_loss = agg_loss(
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode="seq-mean-token-mean", **config.global_batch_info
+    )
+
+    # For compatibility, return zero for pg_clipfrac_lower (not used in standard GSPO)
+    pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
+    pg_clipfrac_lower = torch.tensor(0.0, device=pg_loss.device)
+
+    ppo_kl = verl_F.masked_mean(-negative_approx_kl, response_mask)
+    pg_metrics = {
+        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
+        "actor/ppo_kl": ppo_kl.detach().item(),
+        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+    }
+    return pg_loss, pg_metrics
+
+def compute_policy_loss_espo_kmeans(
+    entropy:torch.Tensor,
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    loss_agg_mode: str = "seq-mean-token-mean",
+    config: Optional[ActorConfig] = None,
+    rollout_is_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """
+    Compute the clipped policy objective and related metrics for ESPO-Kmeans
+
+    Args:
+        entropy (torch.Tensor):
+            entropy of acytions under the current policy, shape (batch_size, response_length).
+        old_log_prob (torch.Tensor):
+            Log-probabilities of actions under the old policy, shape (batch_size, response_length).
+        log_prob (torch.Tensor):
+            Log-probabilities of actions under the current policy, shape (batch_size, response_length).
+        advantages (torch.Tensor):
+            Advantage estimates for each action, shape (batch_size, response_length).
+        response_mask (torch.Tensor):
+            Mask indicating which tokens to include in the loss, shape (batch_size, response_length).
+        loss_agg_mode (str, optional):
+            Aggregation mode for `agg_loss`. For GSPO, it is recommended to use "seq-mean-token-mean".
+    """
+    from sklearn.cluster import KMeans
+
+    assert config is not None
+    assert isinstance(config, ActorConfig)
+    alpha=config.alpha if config.alpha is not None else 1.0
+    n_clusters = config.n_clusters if config.n_clusters is not None else 4
+    vocab_size=config.vocab_size if config.vocab_size is not None else 150000
+
+    seq_lengths = torch.sum(response_mask, dim=-1).clamp(min=1)
+    entropy = entropy*response_mask
+    entropy_cpu = entropy.detach().cpu().numpy()
+    all_labels = []       # 保存每个样本的 token 聚类标签，长度 256，每个元素是 shape (8192,)
+    # breakpoint()
+    for b in range(entropy_cpu.shape[0]):
+        length = int(seq_lengths[b].item())
+        # 截取有效长度
+        ent_vec = entropy_cpu[b][:length]  # shape: (length,)
+
+        ent_input = ent_vec.reshape(-1, 1)  # KMeans 输入 shape: (N, 1)
+
+        if ent_input.shape[0] < n_clusters:
+            print(ent_input.shape)
+            print(ent_input.tolist())
+            # raise ValueError(f"ent_input.shape[0] < n_clusters")
+            labels_full = np.zeros(length, dtype=int) 
+            
+        else:
+            kmeans = KMeans(n_clusters=n_clusters, random_state=0, n_init="auto")
+            kmeans.fit(ent_input)  # 对所有 Token 进行聚类
+
+            labels_full = kmeans.labels_ # shape: (length,)
+        padded_labels = np.pad(labels_full, (0, entropy.shape[1] - len(labels_full)), 'constant', constant_values=-1)
+        all_labels.append(padded_labels)
+    all_labels_np = np.stack(all_labels)
+
+    # 转为 tensor
+    all_labels_tensor = torch.from_numpy(all_labels_np).to(entropy.device)
+    # mask_labels=[]
+    
+    vocab_coeff = math.log(vocab_size)
+    negative_approx_kl = log_prob - old_log_prob
+    log_seq_importance_ratio = torch.zeros_like(negative_approx_kl)
+    clip=torch.zeros_like(entropy)
+    for label_i in range(n_clusters):
+        # mask_label_i=(all_labels_tensor==label_i) * response_mask
+        mask_label_i = (all_labels_tensor == label_i) & (response_mask.bool())
+        mask_label_i = mask_label_i.to(response_mask.dtype)
+        # mask_labels.append(mask_label_i)
+        lengths_label_i=torch.sum(mask_label_i,dim=-1).clamp(min=1)
+
+        #process importance ratio
+        negative_approx_kl_label_i = torch.sum(negative_approx_kl * mask_label_i, dim=-1) / lengths_label_i
+        log_importance_ratio_label_i = log_prob - log_prob.detach() + negative_approx_kl_label_i.detach().unsqueeze(-1)
+        log_seq_importance_ratio+=log_importance_ratio_label_i*mask_label_i
+
+        #process clip range
+        clip_label_i=alpha/vocab_coeff*torch.sum(entropy*mask_label_i,dim=-1).unsqueeze(1)/lengths_label_i.unsqueeze(1)
+        clip+=clip_label_i*mask_label_i
+    
+    log_seq_importance_ratio = torch.clamp(log_seq_importance_ratio, max=10.0) 
+    # finaly exp() to remove log
+    seq_importance_ratio = torch.exp(log_seq_importance_ratio)
+
+    pg_losses1 = -advantages * seq_importance_ratio
+    pg_losses2 = -advantages * torch.clamp(seq_importance_ratio, 1 - clip, 1 + clip)
+    pg_losses = torch.maximum(pg_losses1, pg_losses2)
+
+    # if (seq_importance_ratio > 1.01).any():
+    #     breakpoint()
+    
+    # Apply rollout correction weights if provided
+    if rollout_is_weights is not None:
+        pg_losses = pg_losses * rollout_is_weights
+
+    # for GSPO, we need to aggregate the loss at the sequence level (seq-mean-token-mean)
+    pg_loss = agg_loss(
+        loss_mat=pg_losses, loss_mask=response_mask, loss_agg_mode="seq-mean-token-mean", **config.global_batch_info
+    )
+
+    # For compatibility, return zero for pg_clipfrac_lower (not used in standard GSPO)
+    pg_clipfrac = verl_F.masked_mean(torch.gt(pg_losses2, pg_losses1).float(), response_mask)
+    pg_clipfrac_lower = torch.tensor(0.0, device=pg_loss.device)
+
+    ppo_kl = verl_F.masked_mean(-negative_approx_kl, response_mask)
+    pg_metrics = {
+        "actor/pg_clipfrac": pg_clipfrac.detach().item(),
+        "actor/ppo_kl": ppo_kl.detach().item(),
+        "actor/pg_clipfrac_lower": pg_clipfrac_lower.detach().item(),
+    }
+    return pg_loss, pg_metrics
 
 @register_policy_loss("dppo_tv")
 def compute_policy_loss_dppo_tv(

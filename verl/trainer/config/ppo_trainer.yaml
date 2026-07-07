@@ -111,7 +111,7 @@ algorithm:
 
 # config for the trainer
 trainer:
-
+  math_reward_manager: False
   # Whether to balance batch sizes across distributed workers
   balance_batch: True
 

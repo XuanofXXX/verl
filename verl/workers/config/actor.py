@@ -147,6 +147,9 @@ class ActorConfig(BaseConfig):
         "model_config",
     }
 
+    alpha: float = 1.0
+    n_clusters: int = 4
+    vocab_size: int = 150000
     strategy: str = MISSING
     ppo_mini_batch_size: int = 256
     ppo_micro_batch_size: Optional[int] = None  # deprecate

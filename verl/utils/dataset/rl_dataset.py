@@ -119,6 +119,7 @@ class RLHFDataset(Dataset):
         self.filter_overlong_prompts = config.get("filter_overlong_prompts", True)
         self.apply_chat_template_kwargs = config.get("apply_chat_template_kwargs", {})
         self.mm_processor_kwargs = config.get("mm_processor_kwargs", {})
+        self.enable_thinking = config.get("enable_thinking", None)
 
         # Mirror AgentLoopWorker's tool loading so length filtering sees the
         # same schemas the rollout will.
@@ -211,6 +212,8 @@ class RLHFDataset(Dataset):
                         if self.tool_schemas is not None:
                             apply_kwargs["tools"] = self.tool_schemas
 
+                        if self.enable_thinking is not None:
+                            apply_kwargs["enable_thinking"] = self.enable_thinking
                         raw_prompt = self.processor.apply_chat_template(
                             messages, add_generation_prompt=True, tokenize=False, **apply_kwargs
                         )
@@ -256,6 +259,8 @@ class RLHFDataset(Dataset):
                         apply_kwargs.pop("return_dict", None)
                         apply_kwargs.pop("return_tensors", None)
 
+                        if self.enable_thinking is not None:
+                            apply_kwargs["enable_thinking"] = self.enable_thinking
                         tokenized_prompt = tokenizer.apply_chat_template(
                             doc[prompt_key], add_generation_prompt=True, tokenize=True, **apply_kwargs
                         )
@@ -292,6 +297,12 @@ class RLHFDataset(Dataset):
             return state
 
         return self.__dict__.copy()
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if not getattr(self, "serialize_dataset", False):
+            self._download()
+            self._read_files_and_tokenize()
 
     def __len__(self):
         return len(self.dataframe)
