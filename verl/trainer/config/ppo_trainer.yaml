@@ -361,7 +361,7 @@ global_profiler:
 transfer_queue:
 
   # Whether to enable TransferQueue
-  enable: False
+  enable: True
 
   # Metrics configuration for TransferQueue
   metrics:

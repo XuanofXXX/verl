@@ -1,6 +1,24 @@
-working_dir: ./
-excludes: ["/.git/"]
+# working_dir 由 `ray job submit --working-dir` 提供，这里不重复指定。
+excludes:
+  - "/.git/"
+  - ".venv/"
+  - "venv/"
+  - "output/"
+  - "output_hmart/"
+  - "outputs"
+  - "**/__pycache__/"
+  - "*.pyc"
+  - "*.parquet"
+  - "*.pt"
+  - "*.ckpt"
+  - "*.tar.gz"
+  - "data/"
+  - "wandb/"
+  - "tensorboard_logs/"
+  - "rollout_data/"
+  - "val_data/"
 env_vars:
+  PYTHONUNBUFFERED: "1"
   TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
   CUDA_DEVICE_MAX_CONNECTIONS: "1"
   HCCL_HOST_SOCKET_PORT_RANGE: "auto"

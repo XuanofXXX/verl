@@ -184,21 +184,14 @@ def _compute_rollout_moe_load_balance_metrics_from_counts(
     load_matrix = load_matrix / load_matrix.sum(dim=1, keepdim=True).clamp_min(1.0)
     num_experts = load_matrix.shape[1]
     deviation = load_matrix * num_experts - 1.0
-    max_vio = deviation.max(dim=1).values
-    min_vio = deviation.min(dim=1).values
-    avg_vio = deviation.abs().mean(dim=1)
+    per_layer_max_vio = deviation.max(dim=1).values
+    per_layer_min_vio = deviation.min(dim=1).values
 
     metrics: dict[str, Any] = {}
-    for i in range(load_matrix.shape[0]):
-        metrics[f"{prefix}/max_vio/layer_{i}"] = max_vio[i].detach().item()
-        metrics[f"{prefix}/min_vio/layer_{i}"] = min_vio[i].detach().item()
-        metrics[f"{prefix}/avg_vio/layer_{i}"] = avg_vio[i].detach().item()
-    metrics[f"{prefix}/max_vio/max"] = max_vio.max().detach().item()
-    metrics[f"{prefix}/max_vio/avg"] = max_vio.mean().detach().item()
-    metrics[f"{prefix}/min_vio/max"] = min_vio.max().detach().item()
-    metrics[f"{prefix}/min_vio/avg"] = min_vio.mean().detach().item()
-    metrics[f"{prefix}/avg_vio/max"] = avg_vio.max().detach().item()
-    metrics[f"{prefix}/avg_vio/avg"] = avg_vio.mean().detach().item()
+    metrics[f"{prefix}/max_vio"] = per_layer_max_vio.max().detach().item()
+    metrics[f"{prefix}/min_vio"] = per_layer_min_vio.min().detach().item()
+    metrics[f"{prefix}/mean_max_vio"] = per_layer_max_vio.mean().detach().item()
+    metrics[f"{prefix}/mean_min_vio"] = per_layer_min_vio.mean().detach().item()
     return metrics
 
 
