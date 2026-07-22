@@ -77,7 +77,10 @@ class Tracking:
             if config and config["trainer"].get("wandb_proxy", None):
                 settings = wandb.Settings(https_proxy=config["trainer"]["wandb_proxy"])
             entity = os.environ.get("WANDB_ENTITY", None)
-            wandb.init(project=project_name, name=experiment_name, entity=entity, config=config, settings=settings)
+            # Allow overriding the wandb display name via env var, so the run name
+            # can be decoupled from `experiment_name` (which also names LOG_DIR / ckpt dir).
+            wandb_name = os.environ.get("WANDB_RUN_NAME", experiment_name)
+            wandb.init(project=project_name, name=wandb_name, entity=entity, config=config, settings=settings)
             self.logger["wandb"] = wandb
 
         if "trackio" in default_backend:
