@@ -52,6 +52,7 @@ from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
     compute_moe_lb_metrics,
+    compute_moe_lb_metrics_generic,
     compute_throughout_metrics,
     compute_timing_metrics,
     compute_variance_proxy_metrics,
@@ -120,6 +121,11 @@ class PPOTrainer(ABC):
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         self.replay_buffer = self._build_replay_buffer()
         self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
+            model_config=self.config.actor_rollout_ref.model
+        )
+        # Separate accumulator for training-side MoE LB; fed by the same routed_experts
+        # captured during rollout, but emitted under actor/moe/ on its own interval.
+        self._actor_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
             model_config=self.config.actor_rollout_ref.model
         )
 
@@ -1481,11 +1487,19 @@ class PPOTrainer(ABC):
             "num_turns",
         ]
         moe_lb_metrics_interval = self.config.actor_rollout_ref.rollout.get("moe_load_balance_metrics_interval", 0)
+        # Training-side MoE LB reuses the routed-expert assignments captured during rollout
+        # (R2 router-replay). It shares the same data as the rollout-side metrics but uses a
+        # separate interval and the `actor/moe/` prefix.
+        actor_moe_lb_metrics_interval = self.config.actor_rollout_ref.actor.get(
+            "moe_load_balance_metrics_interval", 0
+        )
+        # Request routed_experts when either side is enabled.
+        effective_moe_lb_interval = max(moe_lb_metrics_interval, actor_moe_lb_metrics_interval)
         data = get_metric_data_with_optional_routed_experts(
             keys=batch.keys,
             partition_id=batch.partition_id,
             fields=fields,
-            moe_lb_metrics_interval=moe_lb_metrics_interval,
+            moe_lb_metrics_interval=effective_moe_lb_interval,
             global_steps=global_steps,
             accumulator=self._rollout_moe_lb_metrics_accumulator,
             kv_batch_get=tq.kv_batch_get,
@@ -1529,6 +1543,15 @@ class PPOTrainer(ABC):
                 moe_lb_metrics_interval=moe_lb_metrics_interval,
                 global_steps=global_steps,
                 accumulator=self._rollout_moe_lb_metrics_accumulator,
+            )
+        )
+        metrics.update(
+            compute_moe_lb_metrics_generic(
+                metrics_batch=metrics_batch,
+                moe_lb_metrics_interval=actor_moe_lb_metrics_interval,
+                global_steps=global_steps,
+                accumulator=self._actor_moe_lb_metrics_accumulator,
+                prefix="actor/moe",
             )
         )
         metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))

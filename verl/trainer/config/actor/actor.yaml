@@ -265,6 +265,10 @@ profiler:
       # Whether to fail on unknown stage or missing msprobe
       strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
 
+# Interval (in global steps) to log training-side MoE load-balance metrics
+# (actor/moe/max_vio, min_vio, mean_max_vio, mean_min_vio). 0 = off.
+moe_load_balance_metrics_interval: 0
+
 # Router replay configuration for MoE models
 router_replay:
 

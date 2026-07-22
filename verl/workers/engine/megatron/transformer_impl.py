@@ -516,6 +516,17 @@ class MegatronEngine(BaseEngine):
         # free cached blocks before grad-norm all_reduce to reduce OOM on tight VRAM.
         if getattr(self, "_distillation_use_topk_active", False):
             get_torch_device().empty_cache()
+
+        # Reset MoE global aux-loss trackers (global_aux_loss / global_sym_kl_aux_loss)
+        # that were accumulated during the preceding forward-backward pass. verl does not
+        # call megatron's `finalize_model_grads` (which normally does this reset), so without
+        # it `global_tokens_per_expert` / `ga_steps` leak across training steps and the global
+        # aux loss decays toward a stale running average (new-batch weight ~ 1/ga_steps -> 0).
+        # No-op for non-MoE models: reset_model_temporary_tensors guards on `hasattr`.
+        from megatron.core.distributed.finalize_model_grads import reset_model_temporary_tensors
+
+        reset_model_temporary_tensors(self.tf_config, self.module)
+
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
 
         if update_successful:

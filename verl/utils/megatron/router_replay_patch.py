@@ -257,7 +257,13 @@ def _get_aux_loss_coeff(_self, aux_loss_type: str) -> float:
 
 def _is_aux_loss_enabled(_self) -> bool:
     """Check if the auxiliary loss is enabled."""
-    for aux_loss_type in ["aux_loss", "seq_aux_loss", "global_aux_loss"]:
+    for aux_loss_type in [
+        "aux_loss",
+        "seq_aux_loss",
+        "global_aux_loss",
+        "sym_kl_aux_loss",
+        "global_sym_kl_aux_loss",
+    ]:
         if _get_aux_loss_coeff(_self, aux_loss_type) > 0:
             return True
     return False
@@ -324,6 +330,11 @@ def patched_routing(self, logits: torch.Tensor, *args, **kwargs):
         probs = self._apply_aux_loss(probs, scores_for_aux_loss, routing_map_for_aux_loss)
         probs = self._apply_seq_aux_loss(probs, scores_for_aux_loss, routing_map_for_aux_loss, seq_length, bsz)
         probs = self._apply_global_aux_loss(probs, scores_for_aux_loss, routing_map_for_aux_loss)
+        # Symmetric-KL gradient-proxy load-balancing losses (YuLan mcore extension).
+        # NOTE: _apply_global_sym_kl_aux_loss reuses the global_tokens_per_expert tracker
+        # updated by _apply_global_aux_loss when both are enabled, so it must run after it.
+        probs = self._apply_sym_kl_aux_loss(probs, scores_for_aux_loss, routing_map_for_aux_loss)
+        probs = self._apply_global_sym_kl_aux_loss(probs, scores_for_aux_loss, routing_map_for_aux_loss)
 
     # Update expert bias and tokens_per_expert
     # Prevent extra local tokens accumulation on evaluation or activation recomputation

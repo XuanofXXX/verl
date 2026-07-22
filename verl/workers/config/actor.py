@@ -136,6 +136,8 @@ class ActorConfig(BaseConfig):
         use_fused_kernels (bool): Whether to use custom fused kernels (e.g., FlashAttention, fused MLP).
         data_loader_seed (int): Seed for data loader. If None, uses global seed.
         router_replay (RouterReplayConfig): Configuration for router replay in MoE models.
+        moe_load_balance_metrics_interval (int): Interval (global steps) to log training-side
+            MoE load-balance metrics (max_vio, min_vio, mean_max_vio, mean_min_vio). 0 = disabled.
     """
 
     _mutable_fields = BaseConfig._mutable_fields | {
@@ -188,6 +190,10 @@ class ActorConfig(BaseConfig):
     rollout_n: int = MISSING  # must be override by sampling config
     model_config: HFModelConfig = field(default_factory=BaseConfig)
     router_replay: RouterReplayConfig = field(default_factory=RouterReplayConfig)
+
+    # Interval (in global steps) at which to log training-side MoE load-balance
+    # metrics (actor/moe/max_vio, min_vio, mean_max_vio, mean_min_vio). 0 = off.
+    moe_load_balance_metrics_interval: int = 0
 
     # Store global batch info for loss aggregation:
     # dp_size: data parallel size

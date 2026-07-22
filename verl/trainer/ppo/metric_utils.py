@@ -290,6 +290,29 @@ def compute_moe_lb_metrics(
     global_steps: int,
     accumulator: "RolloutMoELoadBalanceMetricsAccumulator",
 ) -> dict[str, Any]:
+    return compute_moe_lb_metrics_generic(
+        metrics_batch=metrics_batch,
+        moe_lb_metrics_interval=moe_lb_metrics_interval,
+        global_steps=global_steps,
+        accumulator=accumulator,
+        prefix="rollout/moe",
+    )
+
+
+def compute_moe_lb_metrics_generic(
+    metrics_batch: DataProto,
+    moe_lb_metrics_interval: int,
+    global_steps: int,
+    accumulator: "RolloutMoELoadBalanceMetricsAccumulator",
+    prefix: str = "rollout/moe",
+) -> dict[str, Any]:
+    """Accumulate routed-expert counts and emit MoE load-balance metrics every N steps.
+
+    Shared by rollout-side (`rollout/moe/`) and training-side (`actor/moe/`) logging.
+    The training side is fed by the same routed_experts captured during rollout
+    (R2 router-replay); it reflects the actor's routing at rollout time, not a
+    separate training-forward capture.
+    """
     if moe_lb_metrics_interval <= 0:
         return {}
 
@@ -301,13 +324,13 @@ def compute_moe_lb_metrics(
         return {}
 
     routed_expert_assignments = accumulator.total_assignments()
-    metrics = accumulator.pop_metrics()
-    metrics["rollout/moe/routed_experts_found"] = float(routed_expert_assignments > 0)
-    metrics["rollout/moe/routed_expert_assignments"] = routed_expert_assignments
+    metrics = accumulator.pop_metrics(prefix=prefix)
+    metrics[f"{prefix}/routed_experts_found"] = float(routed_expert_assignments > 0)
+    metrics[f"{prefix}/routed_expert_assignments"] = routed_expert_assignments
     if not updated_moe_lb_metrics and routed_expert_assignments == 0:
         accumulator.warn_skip_once(
-            "no_routed_expert_counts",
-            "Skipping rollout MoE load-balance metrics because no routed expert counts were found.",
+            f"no_routed_expert_counts_{prefix.replace('/', '_')}",
+            f"Skipping {prefix} MoE load-balance metrics because no routed expert counts were found.",
         )
     return metrics
 
