@@ -798,6 +798,19 @@ class AgentLoopWorker:
             start_pos = prompt_output["input_ids"].shape[1] - len(output.prompt_ids)
             end_pos = min(start_pos + length, total_length)
 
+            # R3 fix: vLLM captures routing only for prompt+response-1 (the final
+            # sampled token is never forwarded, so its routing is missing).
+            # input_ids is prompt+response (one longer). Align routed_experts
+            # 1:1 with input_ids so the packed replay doesn't shift per-sample
+            # boundaries; the last token's logits never enter the loss (next-
+            # token shift), so the fill value (0) is irrelevant.
+            valid_input_len = len(output.prompt_ids) + len(output.response_ids)
+            if length == valid_input_len - 1:
+                fill = torch.zeros((1, layer_num, topk_num), dtype=experts_tensor.dtype, device=experts_tensor.device)
+                experts_tensor = torch.cat([experts_tensor, fill], dim=0)
+                length = length + 1
+                end_pos = min(start_pos + length, total_length)
+
             # Add boundary checks for robustness
             if start_pos < 0 or end_pos > total_length:
                 raise ValueError(

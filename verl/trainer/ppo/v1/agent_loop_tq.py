@@ -173,6 +173,18 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             keys.append(f"{uid}_{session_id}_{i}")
             field = output.as_dict()
             field.update(kwargs)
+
+            # R3 fix: vLLM captures routing only for prompt+response-1 (the final
+            # sampled token is never forwarded, so its routing is missing).
+            # input_ids is prompt+response (one longer). Align routed_experts
+            # 1:1 with input_ids so the packed replay doesn't shift per-sample
+            # boundaries; the last token's logits never enter the loss (next-
+            # token shift), so the fill value (0) is irrelevant.
+            rte = field.get("routed_experts", None)
+            if rte is not None and isinstance(rte, torch.Tensor) and rte.shape[0] == input_ids.shape[0] - 1:
+                fill = torch.zeros((1, *rte.shape[1:]), dtype=rte.dtype, device=rte.device)
+                field["routed_experts"] = torch.cat([rte, fill], dim=0)
+
             # do not store raw image/video
             field.pop("multi_modal_data", None)
             # TODO: uniform response_mask and loss_mask
