@@ -59,6 +59,15 @@ try:
     from .megatron import MegatronEngine, MegatronEngineWithLMHead, MegatronEngineWithValueHead
 
     __all__ += ["MegatronEngine", "MegatronEngineWithLMHead", "MegatronEngineWithValueHead"]
-except ImportError:
+# except ImportError:
+#     MegatronEngine = None
+#     MegatronEngineWithLMHead = None
+
+except ImportError as e:
     MegatronEngine = None
     MegatronEngineWithLMHead = None
+    MegatronEngineWithValueHead = None
+
+    raise ImportError(
+        "Failed to import Megatron engines. Please check whether Megatron dependencies are installed correctly."
+    ) from e
