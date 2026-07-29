@@ -246,19 +246,33 @@ def _compute_rollout_moe_load_counts(
     )
 
 
-def compute_rollout_moe_load_balance_metrics(
+def compute_per_trajectory_moe_load_counts(
     routed_experts: torch.Tensor | None,
     response_mask: torch.Tensor | None,
     num_experts: int | None,
-    prefix: str = "rollout/moe",
-) -> dict[str, Any]:
-    """Compute rollout MoE load-balance metrics from returned routed expert ids."""
-    load_counts = _compute_rollout_moe_load_counts(
+) -> torch.Tensor | None:
+    """Per-trajectory [num_layers, num_experts] load counts for a single trajectory.
+
+    Unlike :func:`_compute_rollout_moe_load_counts` (which expects a batched 4D
+    ``[bsz, seqlen, layers, topk]`` tensor), this accepts a single trajectory of
+    shape ``[seqlen, layers, topk]`` (no batch dim) and a response mask of shape
+    ``[response_len]`` or ``[1, response_len]``. It is meant to run on the rollout
+    worker, where ``routed_experts`` is already materialized, so the controller
+    metric path can fetch this tiny vector instead of deserializing the full
+    ``routed_experts`` tensor onto the host (which drives the host-RAM high-water
+    mark when ``enable_rollout_routing_replay`` is on).
+    """
+    if routed_experts is None or response_mask is None or num_experts is None or num_experts <= 0:
+        return None
+    if routed_experts.dim() == 3:
+        routed_experts = routed_experts.unsqueeze(0)
+    if response_mask.dim() == 1:
+        response_mask = response_mask.unsqueeze(0)
+    return _compute_rollout_moe_load_counts(
         routed_experts=routed_experts,
         response_mask=response_mask,
         num_experts=num_experts,
     )
-    return _compute_rollout_moe_load_balance_metrics_from_counts(load_counts, prefix=prefix)
 
 
 def get_metric_data_with_optional_routed_experts(
@@ -273,33 +287,19 @@ def get_metric_data_with_optional_routed_experts(
     if moe_lb_metrics_interval <= 0 or not accumulator.should_request_routed_experts(global_steps):
         return kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
 
-    fields_with_routed_experts = [*fields, "routed_experts"]
+    # Fetch the small per-trajectory [num_layers, num_experts] load_counts that
+    # the rollout worker pre-computes, instead of materializing the full
+    # routed_experts ([bsz, seqlen, layers, topk], tens of GB as int64) on host.
     try:
-        return kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields_with_routed_experts)
-    except ValueError as exc:
-        if "routed_experts" not in str(exc):
-            raise
+        return kv_batch_get(keys=keys, partition_id=partition_id, select_fields=[*fields, "routed_expert_load_counts"])
+    except ValueError:
+        # routed_expert_load_counts not stored (rollout did not record routing);
+        # back off for an interval and fetch just the base fields this step.
         accumulator.defer_routed_experts_retry(global_steps, moe_lb_metrics_interval)
-        accumulator.warn_skip_once("missing_routed_experts", f"Skipping rollout MoE load-balance metrics: {exc}")
         return kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
 
 
 def compute_moe_lb_metrics(
-    metrics_batch: DataProto,
-    moe_lb_metrics_interval: int,
-    global_steps: int,
-    accumulator: "RolloutMoELoadBalanceMetricsAccumulator",
-) -> dict[str, Any]:
-    return compute_moe_lb_metrics_generic(
-        metrics_batch=metrics_batch,
-        moe_lb_metrics_interval=moe_lb_metrics_interval,
-        global_steps=global_steps,
-        accumulator=accumulator,
-        prefix="rollout/moe",
-    )
-
-
-def compute_moe_lb_metrics_generic(
     metrics_batch: DataProto,
     moe_lb_metrics_interval: int,
     global_steps: int,
@@ -309,17 +309,23 @@ def compute_moe_lb_metrics_generic(
     """Accumulate routed-expert counts and emit MoE load-balance metrics every N steps.
 
     Shared by rollout-side (`rollout/moe/`) and training-side (`actor/moe/`) logging.
-    The training side is fed by the same routed_experts captured during rollout
-    (R2 router-replay); it reflects the actor's routing at rollout time, not a
-    separate training-forward capture.
+    Counts come from the per-trajectory `routed_expert_load_counts` that the
+    rollout worker pre-computes, so the controller never materializes the full
+    `routed_experts` tensor; they reflect the actor's routing at rollout time.
     """
     if moe_lb_metrics_interval <= 0:
         return {}
 
-    updated_moe_lb_metrics = accumulator.update(
-        routed_experts=metrics_batch.batch.get("routed_experts", None),
-        response_mask=metrics_batch.batch.get("response_mask", None),
-    )
+    counts = metrics_batch.batch.get("routed_expert_load_counts", None)
+    updated_moe_lb_metrics = False
+    if counts is not None:
+        # counts: [N_traj, num_layers, num_experts] -> [num_layers, num_experts].
+        if torch.is_nested(counts):
+            counts = torch.stack([c for c in counts.unbind()])
+        if counts.dim() >= 3:
+            counts = counts.sum(dim=0)
+        updated_moe_lb_metrics = accumulator.update_counts(counts)
+
     if global_steps % moe_lb_metrics_interval != 0:
         return {}
 
@@ -338,11 +344,8 @@ def compute_moe_lb_metrics_generic(
 class RolloutMoELoadBalanceMetricsAccumulator:
     """Accumulate rollout MoE routed expert counts across a logging interval."""
 
-    def __init__(self, model_config: Any | None = None):
-        self.model_config = model_config
+    def __init__(self):
         self.load_counts: torch.Tensor | None = None
-        self.num_experts: int | None = None
-        self.num_experts_initialized = False
         self.routed_experts_retry_after_step = 0
         self.warned_skip_keys: set[str] = set()
 
@@ -352,50 +355,24 @@ class RolloutMoELoadBalanceMetricsAccumulator:
     def defer_routed_experts_retry(self, global_steps: int, interval: int) -> None:
         self.routed_experts_retry_after_step = global_steps + max(interval, 1)
 
-    def _infer_num_experts(self) -> int | None:
-        if self.num_experts_initialized:
-            return self.num_experts
-
-        if self.model_config is not None:
-            try:
-                self.num_experts = infer_rollout_moe_num_experts(self.model_config)
-            except Exception as exc:
-                self.warn_skip_once(
-                    "num_experts_exception", f"Failed to infer rollout MoE num_experts from model config: {exc}"
-                )
-
-        self.num_experts_initialized = True
-        if self.num_experts is None:
-            self.warn_skip_once(
-                "num_experts_missing",
-                "Skipping rollout MoE load-balance metrics because num_experts could not be inferred "
-                "from actor_rollout_ref.model or the Hugging Face config.",
-            )
-        return self.num_experts
-
     def warn_skip_once(self, key: str, message: str) -> None:
         if key in self.warned_skip_keys:
             return
         logger.warning(message)
         self.warned_skip_keys.add(key)
 
-    def update(
-        self,
-        routed_experts: torch.Tensor | None,
-        response_mask: torch.Tensor | None,
-        num_experts: int | None = None,
-    ) -> bool:
-        if num_experts is None:
-            num_experts = self._infer_num_experts()
-        load_counts = _compute_rollout_moe_load_counts(
-            routed_experts=routed_experts,
-            response_mask=response_mask,
-            num_experts=num_experts,
-        )
+    def update_counts(self, load_counts: torch.Tensor | None) -> bool:
+        """Accumulate pre-computed [num_layers, num_experts] load counts directly.
+
+        Used by the metric path when the rollout worker already computed the
+        per-trajectory counts (so the controller never has to touch the full
+        routed_experts tensor). ``load_counts`` must already be on CPU.
+        """
         if load_counts is None:
             return False
+        load_counts = load_counts.to(device="cpu", dtype=torch.int64)
         if self.load_counts is None:
-            self.load_counts = load_counts
+            self.load_counts = load_counts.clone()
         elif self.load_counts.shape == load_counts.shape:
             self.load_counts += load_counts
         else:
@@ -404,7 +381,7 @@ class RolloutMoELoadBalanceMetricsAccumulator:
                 self.load_counts.shape,
                 load_counts.shape,
             )
-            self.load_counts = load_counts
+            self.load_counts = load_counts.clone()
         return True
 
     def compute(self, prefix: str = "rollout/moe") -> dict[str, Any]:

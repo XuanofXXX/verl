@@ -33,6 +33,10 @@ from verl.experimental.agent_loop import (
 )
 from verl.utils.ray_utils import auto_await
 from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.trainer.ppo.metric_utils import (
+    compute_per_trajectory_moe_load_counts,
+    infer_rollout_moe_num_experts,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -184,6 +188,27 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if rte is not None and isinstance(rte, torch.Tensor) and rte.shape[0] == input_ids.shape[0] - 1:
                 fill = torch.zeros((1, *rte.shape[1:]), dtype=rte.dtype, device=rte.device)
                 field["routed_experts"] = torch.cat([rte, fill], dim=0)
+
+            # Pre-compute per-trajectory MoE load counts on the rollout side so the
+            # controller metric path fetches this tiny [num_layers, num_experts]
+            # vector instead of deserializing the full routed_experts tensor
+            # ([seqlen, layers, topk], tens of GB as int64) onto the host.
+            aligned_rte = field.get("routed_experts", None)
+            if aligned_rte is not None and isinstance(aligned_rte, torch.Tensor) and aligned_rte.dim() == 3:
+                _rm = field.get("response_mask", None)
+                if _rm is not None:
+                    if not hasattr(self, "_rollout_num_experts"):
+                        self._rollout_num_experts = infer_rollout_moe_num_experts(self.config.actor_rollout_ref.model)
+                    _num_experts = self._rollout_num_experts
+                    if _num_experts is None:
+                        _num_experts = int(aligned_rte.max().item()) + 1
+                    _counts = compute_per_trajectory_moe_load_counts(
+                        routed_experts=aligned_rte,
+                        response_mask=_rm,
+                        num_experts=_num_experts,
+                    )
+                    if _counts is not None:
+                        field["routed_expert_load_counts"] = _counts.to(torch.int64)
 
             # do not store raw image/video
             field.pop("multi_modal_data", None)
