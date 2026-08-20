@@ -4,6 +4,8 @@
 **/_build/
 **/*.ckpt
 **/outputs
+**/output
+data/
 **/*.tar.gz
 **/playground
 **/wandb
