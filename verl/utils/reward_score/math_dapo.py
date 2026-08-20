@@ -236,6 +236,15 @@ def verify(
         return correct == 1, pred
 
     correct, pred = is_correct_minerva(solution_str, answer)
+    if pred == "[INVALID]":
+        # Fall back to \boxed{} extraction when no "Answer:" line is present,
+        # so boxed outputs are still scored instead of being marked invalid.
+        boxed = last_boxed_only_string(solution_str)
+        if boxed is not None:
+            extracted = remove_boxed(boxed)
+            if extracted is not None:
+                pred = normalize_final_answer(extracted)
+                correct = pred == normalize_final_answer(answer)
     return correct, pred
 
 
