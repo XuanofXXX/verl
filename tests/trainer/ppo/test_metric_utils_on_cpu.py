@@ -349,6 +349,35 @@ class TestComputeDataMetrics(unittest.TestCase):
         self.assertIn("critic/rewards/mean", metrics)
         self.assertIn("response_length/mean", metrics)
 
+    def test_prompt_outcomes_after_reordering(self):
+        # Interleaved groups: correct, incorrect, mixed, partial, and aborted.
+        for key, value in self.batch.batch.items():
+            self.batch.batch[key] = value.repeat(5, 1)
+        self.batch.non_tensor_batch = {
+            "uid": np.array(["a", "b", "c", "d", "e"] * 2),
+            "acc": np.array([1, 0, 1, 0.5, 1, 1, 0, 0, 0.5, 0]),
+        }
+        self.batch.batch["response_mask"][-1] = 0
+        metrics = compute_data_metrics(self.batch, use_critic=False)
+        self.assertEqual(metrics["rollout/prompt_count"], 5)
+        self.assertEqual(metrics["rollout/prompt_all_correct_count"], 1)
+        self.assertEqual(metrics["rollout/prompt_all_incorrect_count"], 1)
+        self.assertEqual(metrics["rollout/prompt_all_correct_ratio"], 0.2)
+        self.assertEqual(metrics["rollout/prompt_all_incorrect_ratio"], 0.2)
+
+    def test_prompt_outcomes_use_raw_scores_without_accuracy(self):
+        self.batch.non_tensor_batch = {"uid": np.array(["a", "b"])}
+        self.batch.batch["token_level_scores"] = torch.tensor([[0.0, 1.0], [0.0, 0.0]])
+        metrics = compute_data_metrics(self.batch, use_critic=False)
+        self.assertEqual(metrics["rollout/prompt_count"], 2)
+        self.assertEqual(metrics["rollout/prompt_all_correct_count"], 1)
+        self.assertEqual(metrics["rollout/prompt_all_incorrect_count"], 1)
+
+    def test_prompt_outcomes_without_uid(self):
+        self.batch.non_tensor_batch = {}
+        metrics = compute_data_metrics(self.batch, use_critic=False)
+        self.assertNotIn("rollout/prompt_count", metrics)
+
 
 class TestComputeTimingMetrics(unittest.TestCase):
     """Tests for the compute_timing_metrics function."""

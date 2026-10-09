@@ -441,6 +441,7 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
             - critic/vf_explained_var: Explained variance of the value function (if use_critic=True)
             - response_length/mean, max, min, clip_ratio: Statistics about response lengths
             - prompt_length/mean, max, min, clip_ratio: Statistics about prompt lengths
+            - rollout/prompt_*: Prompt counts and all-correct/all-incorrect counts and ratios (1/0 accuracy)
             - num_turns/mean, max, min: Statistics about the number of multi-turn conversations
     """
     sequence_score = batch.batch["token_level_scores"].sum(-1)
@@ -584,6 +585,30 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         "prompt_length/min": torch.min(prompt_length).detach().item(),
         "prompt_length/clip_ratio": torch.mean(torch.eq(prompt_length, max_prompt_length).float()).detach().item(),
     }
+
+    # Group by uid because load balancing may reorder responses. Use accuracy
+    # before reward shaping (e.g. KL or length penalties) whenever available.
+    # Exact 1/0 represent correct/incorrect; partial or unknown scores satisfy
+    # neither condition. Keep every rollout, including aborted responses.
+    if "uid" in batch.non_tensor_batch:
+        outcomes = batch.non_tensor_batch.get("acc")
+        if outcomes is None:
+            outcomes = sequence_score.detach().cpu().numpy()
+        prompt_outcomes = defaultdict(list)
+        for uid, outcome in zip(batch.non_tensor_batch["uid"], outcomes, strict=True):
+            prompt_outcomes[uid].append(outcome)
+        num_prompts = len(prompt_outcomes)
+        all_correct = sum(all(value == 1 for value in values) for values in prompt_outcomes.values())
+        all_incorrect = sum(all(value == 0 for value in values) for values in prompt_outcomes.values())
+        metrics.update(
+            {
+                "rollout/prompt_count": num_prompts,
+                "rollout/prompt_all_correct_count": all_correct,
+                "rollout/prompt_all_incorrect_count": all_incorrect,
+                "rollout/prompt_all_correct_ratio": all_correct / num_prompts if num_prompts else 0.0,
+                "rollout/prompt_all_incorrect_ratio": all_incorrect / num_prompts if num_prompts else 0.0,
+            }
+        )
 
     # multi-turn conversation
     if "__num_turns__" in batch.non_tensor_batch:
