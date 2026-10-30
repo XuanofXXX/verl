@@ -218,6 +218,51 @@ def hf_to_mcore_config_qwen2moe(
     return check_and_construct_configs(args, TransformerConfig)
 
 
+def hf_to_mcore_config_deepseek_moe(
+    hf_config: PretrainedConfig, dtype: torch.dtype, **override_transformer_config_kwargs
+) -> TransformerConfig:
+    """Convert the legacy DeepSeek-MoE (``DeepseekForCausalLM``) configuration.
+
+    This is the pre-MLA DeepSeek MoE architecture.  It uses ordinary RoPE MHA
+    and SwiGLU experts, rather than the MLA layout used by DeepSeek-V3.
+    ``first_k_dense_replace`` dense layers precede periodically placed MoE
+    layers; DeepSeek-MoE-16B has one dense layer followed by MoE layers.
+    """
+    moe_layer_freq = []
+    for layer_idx in range(hf_config.num_hidden_layers):
+        is_moe = layer_idx >= hf_config.first_k_dense_replace and (layer_idx % hf_config.moe_layer_freq == 0)
+        moe_layer_freq.append(int(is_moe))
+
+    args: dict = _get_base_transformer_config(
+        hf_config=hf_config,
+        dtype=dtype,
+        use_cpu_initialization=False,
+        add_bias_linear=False,
+        add_qkv_bias=False,
+        layernorm_epsilon=hf_config.rms_norm_eps,
+        moe_ffn_hidden_size=hf_config.moe_intermediate_size,
+        moe_router_topk=hf_config.num_experts_per_tok,
+        num_moe_experts=hf_config.n_routed_experts,
+        moe_shared_expert_intermediate_size=hf_config.moe_intermediate_size * hf_config.n_shared_experts,
+        moe_aux_loss_coeff=hf_config.aux_loss_alpha,
+        moe_router_load_balancing_type="none",
+        moe_router_score_function=hf_config.scoring_func,
+        # DeepSeek applies softmax over *all* experts before selecting top-k.
+        # ``norm_topk_prob`` is false in DeepSeek-MoE-16B, so the selected
+        # weights must retain their original (not re-normalized) probability
+        # mass.  MCore's pre-softmax path implements exactly that behavior.
+        moe_router_pre_softmax=True,
+        moe_layer_freq=moe_layer_freq,
+        moe_shared_expert_overlap=False,
+        moe_grouped_gemm=True,
+        persist_layer_norm=True,
+        bias_activation_fusion=True,
+        bias_dropout_fusion=True,
+    )
+    args.update(override_transformer_config_kwargs)
+    return check_and_construct_configs(args, TransformerConfig)
+
+
 def hf_to_mcore_config_mixtral(
     hf_config: PretrainedConfig, dtype: torch.dtype, **override_transformer_config_kwargs
 ) -> TransformerConfig:

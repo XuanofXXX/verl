@@ -67,6 +67,7 @@ from .config_converter import (
     PretrainedConfig,
     TransformerConfig,
     hf_to_mcore_config_dense,
+    hf_to_mcore_config_deepseek_moe,
     hf_to_mcore_config_dpskv3,
     hf_to_mcore_config_llama4,
     hf_to_mcore_config_mixtral,
@@ -77,6 +78,7 @@ from .config_converter import (
 from .model_initializer import (
     BaseModelInitializer,
     DeepseekV3Model,
+    DeepseekMoEModel,
     DenseModel,
     MixtralModel,
     Qwen2MoEModel,
@@ -89,6 +91,7 @@ class SupportedModel(Enum):
     QWEN2 = "Qwen2ForCausalLM"  # tested
     QWEN2_MOE = "Qwen2MoeForCausalLM"  # pending
     DEEPSEEK_V3 = "DeepseekV3ForCausalLM"  # not tested
+    DEEPSEEK_MOE = "DeepseekForCausalLM"
     MIXTRAL = "MixtralForCausalLM"  # tested
     QWEN2_5_VL = "Qwen2_5_VLForConditionalGeneration"  # not supported
     LLAMA4 = "Llama4ForConditionalGeneration"  # not tested
@@ -110,6 +113,7 @@ MODEL_CONFIG_CONVERTER_REGISTRY: dict[SupportedModel, Callable[[PretrainedConfig
     SupportedModel.QWEN2: hf_to_mcore_config_dense,
     SupportedModel.QWEN2_MOE: hf_to_mcore_config_qwen2moe,
     SupportedModel.DEEPSEEK_V3: hf_to_mcore_config_dpskv3,
+    SupportedModel.DEEPSEEK_MOE: hf_to_mcore_config_deepseek_moe,
     SupportedModel.MIXTRAL: hf_to_mcore_config_mixtral,
     SupportedModel.QWEN2_5_VL: hf_to_mcore_config_qwen2_5_vl,
     SupportedModel.LLAMA4: hf_to_mcore_config_llama4,
@@ -127,6 +131,7 @@ MODEL_INITIALIZER_REGISTRY: dict[SupportedModel, type[BaseModelInitializer]] = {
     SupportedModel.QWEN2_MOE: Qwen2MoEModel,
     SupportedModel.MIXTRAL: MixtralModel,
     SupportedModel.DEEPSEEK_V3: DeepseekV3Model,
+    SupportedModel.DEEPSEEK_MOE: DeepseekMoEModel,
     SupportedModel.LLAMA4: DenseModel,
     SupportedModel.QWEN3: DenseModel,
     SupportedModel.QWEN3_MOE: Qwen3MoEModel,

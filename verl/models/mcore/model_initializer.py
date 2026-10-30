@@ -166,6 +166,28 @@ class Qwen3MoEModel(BaseModelInitializer):
         return model
 
 
+class DeepseekMoEModel(BaseModelInitializer):
+    """Initializer for the legacy DeepSeek MHA + MoE architecture.
+
+    Unlike Qwen2-MoE, its shared expert is summed directly into the routed
+    expert output and has no learned shared-expert gate.
+    """
+
+    def get_transformer_layer_spec(self, vp_stage=None):
+        assert self.tfconfig.normalization == "RMSNorm", "only RMSNorm is supported for now"
+        extra_kwargs = {} if not self.has_vp_stage else {"vp_stage": vp_stage}
+        return get_gpt_decoder_block_spec(self.tfconfig, use_transformer_engine=True, **extra_kwargs)
+
+    def initialize(self, **kwargs):
+        model = super().initialize(**kwargs)
+        freeze_moe_router = kwargs.get("freeze_moe_router", False)
+        if freeze_moe_router:
+            for layer in model.decoder.layers:
+                if hasattr(layer.mlp, "router"):
+                    layer.mlp.router.weight.requires_grad = False
+        return model
+
+
 class DeepseekV3Model(BaseModelInitializer):
     """Initializer for DeepseekV3 models."""
 

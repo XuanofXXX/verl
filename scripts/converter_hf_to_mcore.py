@@ -48,6 +48,41 @@ from verl.utils.device import get_device_name, get_torch_device
 from verl.utils.megatron_utils import get_model
 
 
+def apply_legacy_deepseek_transformers_patch() -> None:
+    """Restore the helper imported by DeepSeek-MoE's archived remote code.
+
+    Recent Transformers releases removed ``is_torch_fx_available``.  The old
+    DeepSeek implementation only uses it for an optional torch.fx wrapper, so
+    reporting it unavailable keeps eager-mode loading correct.
+    """
+    from transformers.utils import import_utils
+
+    if not hasattr(import_utils, "is_torch_fx_available"):
+        import_utils.is_torch_fx_available = lambda: False
+
+
+def normalize_legacy_deepseek_rope_config(hf_config: AutoConfig) -> None:
+    """Adapt Transformers 5's default RoPE representation for archived DeepSeek code.
+
+    DeepSeek-MoE-16B's remote implementation (written for Transformers 4.36)
+    treats ``rope_scaling=None`` as ordinary RoPE.  Transformers 5 normalizes
+    that default to ``{"rope_type": "default", ...}``, while the archived
+    implementation only understands the old ``type``/``factor`` scaling form.
+    Restore ``None`` for the semantically identical default setting.
+    """
+    if "DeepseekForCausalLM" not in getattr(hf_config, "architectures", []):
+        return
+
+    rope_scaling = getattr(hf_config, "rope_scaling", None)
+    if isinstance(rope_scaling, dict) and rope_scaling.get("rope_type") == "default":
+        hf_config.rope_scaling = None
+        # Transformers 5 stores the canonical form separately as well.  The
+        # legacy remote model reads rope_scaling, but keep both views aligned.
+        if hasattr(hf_config, "rope_parameters"):
+            hf_config.rope_parameters = None
+        print("Normalized default RoPE config for legacy DeepSeek remote code", flush=True)
+
+
 def _init_args():
     """
     Examples:
@@ -227,6 +262,70 @@ def convert_checkpoint_from_transformers_to_megatron(
             numel += safe_copy(shared_fc1_weight, layer.mlp.shared_experts.linear_fc1.weight)
             numel += safe_copy(hf_layer.mlp.shared_expert.down_proj.weight, layer.mlp.shared_experts.linear_fc2.weight)
         print(f"{pp_rank=} {global_layer_idx=} {layer_idx=} {numel=} numel this layer={numel - numel_cur}")
+
+    if pp_rank == pp_size - 1:
+        numel += safe_copy(hf_model.model.norm.weight, model.decoder.final_layernorm.weight)
+        numel += safe_copy(hf_model.lm_head.weight, model.output_layer.weight)
+    return numel
+
+
+@torch.inference_mode()
+def convert_checkpoint_from_transformers_to_megatron_deepseek_moe(
+    hf_model, model, hf_config, layer_start_end: Optional[tuple[int, int]] = None
+):
+    """Load legacy DeepSeek MHA+MoE weights into the matching MCore model."""
+    if layer_start_end is None:
+        layer_start_end = (0, len(model.decoder.layers))
+    layer_start, layer_end = layer_start_end
+    pp_rank = mpu.get_pipeline_model_parallel_rank()
+    pp_size = mpu.get_pipeline_model_parallel_world_size()
+    ep_rank = mpu.get_expert_model_parallel_rank()
+    ep_size = mpu.get_expert_model_parallel_world_size()
+    numel = 0
+    hidden_dim = hf_config.hidden_size
+    head_dim = hidden_dim // hf_config.num_attention_heads
+
+    if pp_rank == 0:
+        numel += safe_copy(hf_model.model.embed_tokens.weight, model.embedding.word_embeddings.weight)
+
+    for local_idx, (layer, hf_layer) in enumerate(
+        zip(model.decoder.layers, hf_model.model.layers[layer_start:layer_end], strict=True)
+    ):
+        global_idx = layer_start + local_idx
+        numel_cur = numel
+        numel += safe_copy(hf_layer.input_layernorm.weight, layer.self_attention.linear_qkv.layer_norm_weight)
+        q = hf_layer.self_attn.q_proj.weight.view([hf_config.num_key_value_heads, head_dim, -1])
+        k = hf_layer.self_attn.k_proj.weight.view([hf_config.num_key_value_heads, head_dim, -1])
+        v = hf_layer.self_attn.v_proj.weight.view([hf_config.num_key_value_heads, head_dim, -1])
+        qkv = torch.cat([q, k, v], dim=1).view(-1, hidden_dim).contiguous()
+        numel += safe_copy(qkv, layer.self_attention.linear_qkv.weight)
+        numel += safe_copy(hf_layer.self_attn.o_proj.weight, layer.self_attention.linear_proj.weight)
+
+        if global_idx < hf_config.first_k_dense_replace:
+            numel += safe_copy(hf_layer.post_attention_layernorm.weight, layer.mlp.linear_fc1.layer_norm_weight)
+            fc1 = torch.cat([hf_layer.mlp.gate_proj.weight, hf_layer.mlp.up_proj.weight])
+            numel += safe_copy(fc1, layer.mlp.linear_fc1.weight)
+            numel += safe_copy(hf_layer.mlp.down_proj.weight, layer.mlp.linear_fc2.weight)
+        else:
+            numel += safe_copy(hf_layer.post_attention_layernorm.weight, layer.pre_mlp_layernorm.weight)
+            numel += safe_copy(hf_layer.mlp.gate.weight, layer.mlp.router.weight)
+            experts_per_rank = hf_config.n_routed_experts // ep_size
+            start, end = ep_rank * experts_per_rank, (ep_rank + 1) * experts_per_rank
+            for expert_idx, expert in enumerate(hf_layer.mlp.experts):
+                if not start <= expert_idx < end:
+                    continue
+                local_expert_idx = expert_idx - start
+                fc1 = torch.cat([expert.gate_proj.weight, expert.up_proj.weight])
+                numel += safe_copy(fc1, layer.mlp.experts.linear_fc1._parameters[f"weight{local_expert_idx}"])
+                numel += safe_copy(
+                    expert.down_proj.weight, layer.mlp.experts.linear_fc2._parameters[f"weight{local_expert_idx}"]
+                )
+            shared_fc1 = torch.cat(
+                [hf_layer.mlp.shared_experts.gate_proj.weight, hf_layer.mlp.shared_experts.up_proj.weight]
+            )
+            numel += safe_copy(shared_fc1, layer.mlp.shared_experts.linear_fc1.weight)
+            numel += safe_copy(hf_layer.mlp.shared_experts.down_proj.weight, layer.mlp.shared_experts.linear_fc2.weight)
+        print(f"{pp_rank=} {global_idx=} {local_idx=} {numel=} numel this layer={numel - numel_cur}")
 
     if pp_rank == pp_size - 1:
         numel += safe_copy(hf_model.model.norm.weight, model.decoder.final_layernorm.weight)
@@ -464,7 +563,7 @@ def noop_context() -> Any:
 
 
 def support_distributed_convert(hf_config: AutoConfig) -> bool:
-    for arch in ["DeepseekV3ForCausalLM", "Qwen3MoeForCausalLM", "Qwen2MoeForCausalLM"]:
+    for arch in ["DeepseekV3ForCausalLM", "DeepseekForCausalLM", "Qwen3MoeForCausalLM", "Qwen2MoeForCausalLM"]:
         if arch in hf_config.architectures:
             return True
     return False
@@ -503,8 +602,13 @@ def convert_hf_to_mcore(
     )
     model_parallel_cuda_manual_seed(0)
 
+    if trust_remote_code:
+        apply_legacy_deepseek_transformers_patch()
+
     # init hf config
     hf_config = AutoConfig.from_pretrained(hf_model_path, trust_remote_code=trust_remote_code)
+    if trust_remote_code:
+        normalize_legacy_deepseek_rope_config(hf_config)
     print(hf_config, flush=True)
 
     if repatch:
@@ -561,11 +665,11 @@ def convert_hf_to_mcore(
     # init hf model
     if "Qwen2_5_VLForConditionalGeneration" in hf_config.architectures:
         hf_model = AutoModelForImageTextToText.from_pretrained(
-            hf_model_path, torch_dtype=torch.bfloat16, trust_remote_code=trust_remote_code
+            hf_model_path, config=hf_config, torch_dtype=torch.bfloat16, trust_remote_code=trust_remote_code
         )
     else:
         hf_model = AutoModelForCausalLM.from_pretrained(
-            hf_model_path, torch_dtype=torch.bfloat16, trust_remote_code=trust_remote_code
+            hf_model_path, config=hf_config, torch_dtype=torch.bfloat16, trust_remote_code=trust_remote_code
         )
     hf_state_dict = hf_model.state_dict()
 
@@ -579,6 +683,10 @@ def convert_hf_to_mcore(
         if "DeepseekV3ForCausalLM" in hf_config.architectures:
             numel_partial: int = convert_checkpoint_from_transformers_to_megatron_dpskv3(
                 hf_model, model[0].module, hf_config, tfconfig=tfconfig, layer_start_end=(layer_start, layer_end)
+            )
+        elif "DeepseekForCausalLM" in hf_config.architectures:
+            numel_partial = convert_checkpoint_from_transformers_to_megatron_deepseek_moe(
+                hf_model, model[0].module, hf_config, layer_start_end=(layer_start, layer_end)
             )
         elif "Qwen3MoeForCausalLM" in hf_config.architectures or "Qwen2MoeForCausalLM" in hf_config.architectures:
             numel_partial: int = convert_checkpoint_from_transformers_to_megatron(
@@ -601,6 +709,8 @@ def convert_hf_to_mcore(
         convert_checkpoint_from_transformers_to_megatron_qwen2_5_vl(hf_model, model[0].module, hf_config)
     elif "DeepseekV3ForCausalLM" in hf_config.architectures:
         convert_checkpoint_from_transformers_to_megatron_dpskv3(hf_model, model[0].module, hf_config, tfconfig=tfconfig)
+    elif "DeepseekForCausalLM" in hf_config.architectures:
+        convert_checkpoint_from_transformers_to_megatron_deepseek_moe(hf_model, model[0].module, hf_config)
     elif "Qwen3MoeForCausalLM" in hf_config.architectures:
         convert_checkpoint_from_transformers_to_megatron(hf_model, model[0].module, hf_config)
     else:

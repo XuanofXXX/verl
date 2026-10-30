@@ -19,10 +19,14 @@ except ImportError:
     print("Megatron-Bridge package not found. Please install Megatron-Bridge with `pip install megatron-bridge`")
     raise
 
+# Register local model extensions before the V1 engine resolves AutoBridge.
+from . import ling3_bridge  # noqa: F401, E402
+
 # Megatron-Bridge >= v0.5.0 exposes these symbols in train_utils.
 # Megatron-Bridge <  v0.5.0 does not, so we fall back to local implementations.
 try:
-    from megatron.bridge.training.utils.train_utils import LinearForLastLayer, freeze_moe_router, make_value_model
+    from megatron.bridge.training.utils.train_utils import LinearForLastLayer, freeze_moe_router
+    from megatron.bridge.training.utils.train_utils import make_value_model as _make_value_model
 except ImportError:
     import torch
     from megatron.core import tensor_parallel
@@ -48,7 +52,7 @@ except ImportError:
 
     AutoMapping.register_module_type("LinearForLastLayer", "replicated")
 
-    def make_value_model(hidden_size, sequence_parallel):
+    def _make_value_model(hidden_size, sequence_parallel):
         from megatron.core import parallel_state
 
         def hook(model):
@@ -99,6 +103,23 @@ except ImportError:
                         ):
                             layer.mlp.shared_experts.gate_bias.requires_grad = False
         return model
+
+
+def make_value_model(hidden_size, sequence_parallel):
+    """Replace the language output head, including inside a vision-language model.
+
+    Keep the original model chunks for the provider; only pass their language
+    models to the Bridge hook so its PP/VPP stage selection remains intact.
+    """
+    value_head_hook = _make_value_model(hidden_size, sequence_parallel)
+
+    def hook(model):
+        model_chunks = model if isinstance(model, list) else [model]
+        language_models = [getattr(chunk, "language_model", chunk) for chunk in model_chunks]
+        value_head_hook(language_models)
+        return model_chunks
+
+    return hook
 
 
 __all__ = [
