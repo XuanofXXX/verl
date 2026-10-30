@@ -1,0 +1,9 @@
+# Qwen3.5 emits XML tool calls through its native chat template.
+defaults:
+  - ppo_codecontests_checkers_multiturn
+  - _self_
+
+actor_rollout_ref:
+  rollout:
+    multi_turn:
+      format: qwen3_coder

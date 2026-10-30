@@ -40,6 +40,11 @@ public/private/generated tests。参考解答和隐藏测试不写入 prompt 或
 本地子进程有资源限制，但不提供文件系统或网络隔离，细节见
 [执行器说明](README_LOCAL_RUNNER.md)。
 
+## 训练配置
+
+checker 数据和 Qwen3.5 工具格式的独立训练配置见 [训练入口说明](README_TRAINING.md)。
+不需要运行预筛选、审计或任何提交平台脚本。
+
 ## 验证
 
 ```bash

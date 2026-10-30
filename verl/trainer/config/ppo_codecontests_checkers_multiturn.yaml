@@ -1,0 +1,8 @@
+# Same CodeContests splits/tests and tool, with per-problem ByteDance checkers.
+defaults:
+  - ppo_codecontests_multiturn
+  - _self_
+
+data:
+  train_files: ${oc.env:VERL_DIR,.}/data/codecontests_checkers_multiturn/train.parquet
+  val_files: ${oc.env:VERL_DIR,.}/data/codecontests_checkers_multiturn/valid.parquet
