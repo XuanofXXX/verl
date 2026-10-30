@@ -1,5 +1,6 @@
 # working_dir 由 `ray job submit --working-dir` 提供，这里不重复指定。
 excludes:
+  - "/.cache/"
   - "/.git/"
   - ".venv/"
   - "venv/"
@@ -17,7 +18,13 @@ excludes:
   - "tensorboard_logs/"
   - "rollout_data/"
   - "val_data/"
+  - "/benchmark/harbor_me2b/runs/"
 env_vars:
+  # IFBench's rule checker runs in Ray reward workers. Worker processes do not
+  # reliably inherit the submission shell's environment, so configure this
+  # shared absolute path in Ray's runtime environment rather than in an
+  # experiment script.
+  NLTK_DATA: "/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl/data/IFBench/nltk_data"
   PYTHONUNBUFFERED: "1"
   TORCH_NCCL_AVOID_RECORD_STREAMS: "1"
   CUDA_DEVICE_MAX_CONNECTIONS: "1"
