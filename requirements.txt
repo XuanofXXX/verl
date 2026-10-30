@@ -26,3 +26,5 @@ latex2sympy2_extended
 math_verify
 tensorboard
 TransferQueue==0.1.10
+megatron-core==0.16
+pyvers
