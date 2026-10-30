@@ -6,7 +6,6 @@
 **/outputs
 **/output
 data/
-**/*.tar.gz
 **/playground
 **/wandb
 
@@ -126,9 +125,39 @@ ENV/
 # data
 *.parquet
 
-
 # local logs
 logs
 log
 outputs
+runs/
 .history
+
+# models
+/models/
+
+# Images and research documents
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.bmp
+*.tif
+*.tiff
+*.ipynb
+*.pdf
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.tar.bz2
+*.tar.xz
+*.7z
+*.rar
+
+# Local outputs and separately cloned benchmark tasks
+/output_hmart
+/route_data_multi/
+/benchmark/terminal-bench-2/
