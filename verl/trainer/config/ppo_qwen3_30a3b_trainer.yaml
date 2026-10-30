@@ -1,0 +1,56 @@
+# Megatron PPO/GAE training with a separate scalar-value critic.
+defaults:
+  - ppo_megatron_trainer
+  - _self_
+
+algorithm:
+  adv_estimator: gae
+  gamma: 1.0
+  lam: 1.0
+
+critic:
+  enable: true
+
+  model:
+    # A separate model initialized from the actor's HF backbone, with a scalar
+    # value head. To use another compatible HF model, replace this path.
+    # Use a literal path here: shell-only env vars may not reach Ray workers.
+    path: ${actor_rollout_ref.model.path}
+    trust_remote_code: ${actor_rollout_ref.model.trust_remote_code}
+    use_remove_padding: true
+    use_fused_kernels: false
+
+  optim:
+    lr: 1e-5
+
+  ppo_mini_batch_size: ${actor_rollout_ref.actor.ppo_mini_batch_size}
+  ppo_micro_batch_size_per_gpu: ${actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu}
+  use_dynamic_bsz: true
+  ppo_max_token_len_per_gpu: ${actor_rollout_ref.actor.ppo_max_token_len_per_gpu}
+  forward_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
+
+  # The v1 trainer uses this field for both critic inference and training.
+  ppo_infer_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
+
+  megatron:
+    # Colocated Megatron engines share model-parallel process groups.
+    tensor_model_parallel_size: ${actor_rollout_ref.actor.megatron.tensor_model_parallel_size}
+    pipeline_model_parallel_size: ${actor_rollout_ref.actor.megatron.pipeline_model_parallel_size}
+    virtual_pipeline_model_parallel_size: ${actor_rollout_ref.actor.megatron.virtual_pipeline_model_parallel_size}
+    context_parallel_size: ${actor_rollout_ref.actor.megatron.context_parallel_size}
+    expert_model_parallel_size: ${actor_rollout_ref.actor.megatron.expert_model_parallel_size}
+    expert_tensor_parallel_size: ${actor_rollout_ref.actor.megatron.expert_tensor_parallel_size}
+    sequence_parallel: ${actor_rollout_ref.actor.megatron.sequence_parallel}
+
+    param_offload: true
+    optimizer_offload: true
+    use_mbridge: true
+
+    # Do not inherit the actor's language-model MCore checkpoint.
+    use_dist_checkpointing: false
+    dist_checkpointing_path: null
+
+    override_transformer_config:
+      recompute_granularity: full
+      recompute_method: block
+      recompute_num_layers: 32

@@ -51,3 +51,27 @@ export VERL_DIR="$PWD"
 ```
 
 本地 CPU 测试覆盖配置拼接及实际 V1 入口分派；不代表真实模型的完整 GPU 训练已验证。
+
+## PPO / GAE 与独立 critic
+
+两套独立配置启用 `adv_estimator=gae` 和 critic，gamma/lam 均为 1：
+
+- `ppo_qwen3_30a3b_trainer`：通用 Megatron PPO/GAE，不绑定 CodeContests 数据。
+- `ppo_codecontests_checkers_multiturn_qwen35_gae`：继承前面的 Qwen3.5 checker 多轮配置。
+
+```bash
+.venv/bin/python -m verl.trainer.main_ppo \
+  --config-name ppo_codecontests_checkers_multiturn_qwen35_gae \
+  actor_rollout_ref.model.path=/absolute/path/to/Qwen3.5-model
+```
+
+critic 从 actor 的 HF backbone 路径初始化，但使用独立的标量 value head，不加载 actor 的
+语言模型 MCore 分布式 checkpoint。critic 默认学习率 `1e-5`，开启参数/优化器 offload，
+使用 mbridge；block recompute 设置需按实际模型层数和显存调整。
+
+critic 的 minibatch、microbatch、token 预算，以及 TP/PP/VPP/CP/EP/ETP/sequence parallel
+都从 actor 配置继承，以匹配共置 Megatron engine 使用的并行进程组。
+`ppo_infer_max_token_len_per_gpu` 显式跟随 token 预算，V1 `_setup` 会把它传到 critic engine 的
+推理及训练上限；不要只修改旧 trainer 中的同名配置。
+
+验证覆盖实际 V1 critic 配置准备语句和 value head 构造，不会加载真实 HF 模型或创建 Ray/GPU worker。
