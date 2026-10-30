@@ -1,0 +1,34 @@
+# Run from the repository root, or set VERL_DIR to the checkout on every worker.
+defaults:
+  - ppo_megatron_trainer
+  - _self_
+
+data:
+  train_files: ${oc.env:VERL_DIR,.}/data/codecontests_multiturn/train.parquet
+  val_files: ${oc.env:VERL_DIR,.}/data/codecontests_multiturn/valid.parquet
+  max_prompt_length: 8192
+  max_response_length: 16384
+
+algorithm:
+  adv_estimator: grpo
+
+actor_rollout_ref:
+  rollout:
+    name: vllm
+    n: 4
+    agent:
+      default_agent_loop: codecontests_tool_agent
+      agent_loop_config_path: ${oc.env:VERL_DIR,.}/examples/codecontests/agent_loop.yaml
+    multi_turn:
+      enable: true
+      format: hermes
+      tool_config_path: ${oc.env:VERL_DIR,.}/examples/codecontests/tools.yaml
+      max_assistant_turns: 3
+      max_parallel_calls: 1
+      # ToolAgentLoop currently applies this limit in characters, not tokens.
+      max_tool_response_length: 16384
+
+reward:
+  custom_reward_function:
+    path: ${oc.env:VERL_DIR,.}/examples/codecontests/multiturn_reward.py
+    name: compute_score

@@ -1,0 +1,27 @@
+tools:
+  - class_name: examples.codecontests.execution_tool.CodeContestsExecutionTool
+    config:
+      type: native
+      timeout: 5
+      total_timeout: 30
+      queue_timeout: 60
+      memory_limit_mb: 1024
+      output_limit_mb: 1
+      diagnostic_chars: 512
+      max_code_chars: 65536
+    tool_schema:
+      type: function
+      function:
+        name: run_codecontests_tests
+        description: >-
+          Execute a complete Python 3 stdin/stdout program against this problem's
+          public tests. Returns pass counts and the first failure's input, expected
+          output, stdout, and truncated stderr/traceback. Hidden tests are never
+          available. Pass raw Python source without Markdown fences.
+        parameters:
+          type: object
+          properties:
+            code:
+              type: string
+              description: Complete Python 3 source reading stdin and writing stdout.
+          required: [code]

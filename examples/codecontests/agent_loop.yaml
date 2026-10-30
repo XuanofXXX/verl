@@ -1,0 +1,3 @@
+- name: codecontests_tool_agent
+  _target_: verl.experimental.agent_loop.tool_agent_loop.ToolAgentLoop
+  emit_last_assistant_response: true

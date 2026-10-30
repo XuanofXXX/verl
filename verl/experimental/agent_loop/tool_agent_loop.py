@@ -100,13 +100,17 @@ class AgentData:
 
 @register("tool_agent")
 class ToolAgentLoop(AgentLoopBase):
-    def __init__(self, *args, tools: Optional[ToolListWrap] = None, **kwargs):
+    def __init__(
+        self, *args, tools: Optional[ToolListWrap] = None, emit_last_assistant_response: bool = False, **kwargs
+    ):
         """Initialize the tool agent loop.
 
         Args:
             tools: Tools to use for the tool agent loop.
+            emit_last_assistant_response: Include the last assistant text in reward metadata.
         """
         super().__init__(*args, **kwargs)
+        self.emit_last_assistant_response = emit_last_assistant_response
 
         self.max_user_turns = self.rollout_config.multi_turn.max_user_turns
         self.max_assistant_turns = self.rollout_config.multi_turn.max_assistant_turns
@@ -210,6 +214,18 @@ class ToolAgentLoop(AgentLoopBase):
             extra_fields=agent_data.extra_fields,
         )
         output.extra_fields.update({"turn_scores": agent_data.turn_scores, "tool_rewards": agent_data.tool_rewards})
+        if self.emit_last_assistant_response:
+            # Outcome verifiers must not accidentally score an earlier attempt or tool output.
+            # If the trajectory was sliced, refuse to expose an untrained suffix for scoring.
+            truncated = len(agent_data.response_mask) > self.response_length
+            output.extra_fields["last_assistant_response"] = (
+                ""
+                if truncated
+                else await self.loop.run_in_executor(
+                    None, lambda: self.tokenizer.decode(agent_data.response_ids, skip_special_tokens=False)
+                )
+            )
+            output.extra_fields["last_assistant_response_truncated"] = truncated
         return output
 
     async def _handle_pending_state(self, agent_data: AgentData, sampling_params: dict[str, Any]) -> AgentState:
