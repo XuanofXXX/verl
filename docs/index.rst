@@ -72,6 +72,7 @@ verl is fast with:
 
    algo/ppo.md
    algo/grpo.md
+   algo/rspo.md
    algo/dapo.md
    algo/spin.md
    algo/sppo.md
@@ -169,7 +170,7 @@ verl is fast with:
 
    hardware/multi_chip_support
    amd_tutorial/index.rst
-   ascend_tutorial/index.rst 
+   ascend_tutorial/index.rst
 
 .. toctree::
    :maxdepth: 1

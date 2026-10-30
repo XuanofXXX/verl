@@ -18,7 +18,7 @@ ENABLE_ROLLOUT_ROUTING_REPLAY=${ENABLE_ROLLOUT_ROUTING_REPLAY:-}
 TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-$HOME/data/gsm8k/train.parquet}
 TEST_DATA_PATH=${TEST_DATA_PATH:-$HOME/data/gsm8k/test.parquet}
 
-train_batch_size=${TRAIN_BATCH_SIZE:-}
+train_batch_size=${TRAIN_BATCH_SIZE:-256}
 ppo_mini_batch_size=${PPO_MINI_BATCH_SIZE:-}
 micro_bs=${MICRO_BS:-3}
 max_prompt_length=${MAX_PROMPT_LENGTH:-}
