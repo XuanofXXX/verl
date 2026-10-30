@@ -1,0 +1,12 @@
+# ALFWorld uses the same Megatron trainer as the Hope math experiments.
+defaults:
+  - ppo_megatron_trainer
+  - _self_
+
+actor_rollout_ref:
+  rollout:
+    agent:
+      default_agent_loop: alfworld
+      agent_loop_config_path: ${oc.env:VERL_DIR}/examples/alfworld/agent_loop.yaml
+    multi_turn:
+      enable: true
