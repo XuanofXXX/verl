@@ -81,10 +81,11 @@ from verl.utils.debug import marked_timer
 from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.utils.import_utils import load_extern_type
 from verl.utils.metric import reduce_metrics
-from verl.utils.py_functional import rename_dict
+from verl.utils.py_functional import list_of_dict_to_dict_of_list, rename_dict
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.skip import SkipManager
 from verl.utils.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
+from verl.utils.transferqueue_cleanup import kv_clear_storage_first
 from verl.workers.config import CriticConfig, DistillationConfig, HFModelConfig
 from verl.workers.engine_workers import ActorRolloutRefWorker, TrainingWorker, TrainingWorkerConfig
 from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
@@ -129,9 +130,7 @@ class PPOTrainer(ABC):
         self.trainer_mode = self.config.trainer.v1.trainer_mode
         self.parameter_sync_step = self.config.trainer.v1.get(self.trainer_mode, {}).get("parameter_sync_step", 1)
         self.replay_buffer = self._build_replay_buffer()
-        self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator(
-            model_config=self.config.actor_rollout_ref.model
-        )
+        self._rollout_moe_lb_metrics_accumulator = RolloutMoELoadBalanceMetricsAccumulator()
         # track mini-batch index within a parameter_sync_step cycle for Decoupled PPO
         self.local_trigger_step = 0
         self._restored_tq_prompt_count = 0
@@ -435,6 +434,26 @@ class PPOTrainer(ABC):
             experiment_name=self.config.trainer.experiment_name,
         )
 
+        # The V1 trainer is the active path when ``trainer.use_v1=true``.
+        # Keep this monitor here (rather than only in the legacy V0 trainer)
+        # so the per-step GPU metrics are emitted by the same logger as the
+        # training metrics.
+        gpu_util_monitor = None
+        if self.config.trainer.get("log_gpu_util", False):
+            from verl.utils.profiler.gpu_util_monitor import GpuUtilMonitor
+
+            gpu_util_monitor = GpuUtilMonitor(interval=self.config.trainer.get("gpu_util_sample_interval", 0.5))
+            gpu_util_monitor.setup()
+            gpu_util_monitor.start()
+            print(
+                "[V1 GPU UTIL DEBUG] monitor requested "
+                f"interval_s={gpu_util_monitor._interval} enabled={gpu_util_monitor._enabled} "
+                f"n_devices={gpu_util_monitor._n_devices}",
+                flush=True,
+            )
+        else:
+            print("[V1 GPU UTIL DEBUG] monitor disabled by trainer.log_gpu_util=false", flush=True)
+
         # perform validation before training
         if self.config.trainer.get("val_before_train", True):
             self.on_validate_begin()
@@ -445,6 +464,8 @@ class PPOTrainer(ABC):
             self.logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
                 self._shutdown_dump_executor()
+                if gpu_util_monitor is not None:
+                    gpu_util_monitor.shutdown()
                 return
 
         current_epoch = self.global_steps // self.steps_per_epoch
@@ -461,6 +482,14 @@ class PPOTrainer(ABC):
             else False
         )
         self.next_step_profile = False
+
+        # Do not attribute setup / initial validation samples to training step 1.
+        if gpu_util_monitor is not None:
+            discarded_gpu_util_metrics = gpu_util_monitor.lap()
+            print(
+                f"[V1 GPU UTIL DEBUG] discarded pre-step samples={discarded_gpu_util_metrics}",
+                flush=True,
+            )
 
         self.on_train_begin()
         last_val_metrics = None
@@ -508,8 +537,15 @@ class PPOTrainer(ABC):
                 self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
 
             # 7. cleanup transfer queue
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            kv_clear_storage_first(keys=batch.keys, partition_id=batch.partition_id)
 
+            if gpu_util_monitor is not None:
+                gpu_util_metrics = gpu_util_monitor.lap()
+                print(
+                    f"[V1 GPU UTIL DEBUG] step={self.global_steps} metrics={gpu_util_metrics}",
+                    flush=True,
+                )
+                metrics.update(gpu_util_metrics)
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
             self.logger.log(data=metrics, step=self.global_steps)
             if dapo_filtered_reward_counts:
@@ -522,6 +558,8 @@ class PPOTrainer(ABC):
             current_epoch = (self.global_steps - 1) // self.steps_per_epoch
             if is_last_step:
                 self._shutdown_dump_executor()
+                if gpu_util_monitor is not None:
+                    gpu_util_monitor.shutdown()
                 pprint(f"Final validation metrics: {last_val_metrics}")
                 progress_bar.close()
                 return
@@ -529,6 +567,8 @@ class PPOTrainer(ABC):
         self.on_train_end()
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+        if gpu_util_monitor is not None:
+            gpu_util_monitor.shutdown()
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         train_batch_size = self.config.data.train_batch_size
@@ -705,19 +745,15 @@ class PPOTrainer(ABC):
         # Used for multimodal LLM, could be None
         self.processor = model_config.processor
 
-        # ESPO: set actor vocab_size from the real tokenizer vocab size so that the
-        # entropy-based clip range in compute_policy_loss_espo(*) matches the model.
-        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") == "espo":
-            real_vocab_size = self.tokenizer.vocab_size
-            with open_dict(self.config):
-                self.config.actor_rollout_ref.actor.vocab_size = real_vocab_size
-
-        # ESPO: set actor vocab_size from the real tokenizer vocab size so that the
-        # entropy-based clip range in compute_policy_loss_espo(*) matches the model.
-        if self.config.actor_rollout_ref.actor.policy_loss.get("loss_mode", "vanilla") == "espo":
-            real_vocab_size = self.tokenizer.vocab_size
-            with open_dict(self.config):
-                self.config.actor_rollout_ref.actor.vocab_size = real_vocab_size
+        # Keep the actor configuration aligned with the actual model vocabulary.
+        # The static default is Qwen-oriented (150000), whereas e.g.
+        # DeepSeek-MoE-16B has 102400 entries.  This is required by ESPO and
+        # avoids silently using a wrong vocabulary-dependent constant in any
+        # policy loss that consults this field.  ``len(tokenizer)`` includes
+        # added tokens, unlike ``tokenizer.vocab_size``.
+        real_vocab_size = len(self.tokenizer)
+        with open_dict(self.config):
+            self.config.actor_rollout_ref.actor.vocab_size = real_vocab_size
 
     def _init_dataloader(self):
         """Initialize train and validate dataloader."""
@@ -945,7 +981,7 @@ class PPOTrainer(ABC):
             if not tag.get("is_prompt", False) and key.split("_", 1)[0] in inflight_uid_set
         ]
         if old_trajectory_keys:
-            tq.kv_clear(keys=old_trajectory_keys, partition_id=partition_id)
+            kv_clear_storage_first(keys=old_trajectory_keys, partition_id=partition_id)
 
         # Treat this as a new dispatch attempt for the resumed training step.
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
@@ -1170,7 +1206,7 @@ class PPOTrainer(ABC):
             dump_all_keys.extend(batch.keys)
 
             # 5. cleanup transfer queue
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            kv_clear_storage_first(keys=batch.keys, partition_id=batch.partition_id)
 
         # logger to wandb
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
@@ -1311,7 +1347,7 @@ class PPOTrainer(ABC):
     def _log_rollout_data(self, batch: KVBatchMeta, timing_raw: dict, rollout_data_dir: str):
         """Fetch rollout data from TransferQueue and dump sorted by uid."""
         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
-            fields = ["uid", "prompts", "responses", "rm_scores", "reward_model"]
+            fields = ["uid", "prompts", "responses", "rm_scores", "reward_model", "extra_fields"]
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
             data["prompts"] = data["prompts"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
             data["responses"] = data["responses"].to_padded_tensor(padding=self.tokenizer.pad_token_id)
@@ -1343,6 +1379,13 @@ class PPOTrainer(ABC):
             scores = [scores[i] for i in sorted_indices]
 
             reward_extra_infos_dict = {"uid": [batch.keys[i] for i in sorted_indices]}
+            extra_fields = data.get("extra_fields")
+            if extra_fields is not None:
+                extras = extra_fields.tolist()
+                infos = [extra.get("reward_extra_info", {}) if isinstance(extra, dict) else {} for extra in extras]
+                extra_keys = set().union(*(info.keys() for info in infos))
+                for key in extra_keys - {"uid", "input", "output", "gts", "score", "step"}:
+                    reward_extra_infos_dict[key] = [infos[i].get(key) for i in sorted_indices]
 
             self._dump_generations(
                 inputs=inputs,
@@ -1653,6 +1696,35 @@ class PPOTrainer(ABC):
         #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+        actor_config = self.config.actor_rollout_ref.actor
+        rspo_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
+            "rspo_enabled", False
+        )
+        pinew_piold_drift_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
+            "pinew_piold_drift_enabled", False
+        )
+        # Both RSPO and the π_new-vs-π_old drift log need old_router_probs,
+        # which is only cached when old log probabilities are recomputed.
+        reweight = (
+            actor_config.megatron.router_replay.get("routing_reweight", {})
+            if actor_config.strategy == "megatron"
+            else {}
+        )
+        reweight_enabled = reweight.get("enabled", False) and reweight.get("mode", "none") != "none"
+        router_reference_enabled = rspo_enabled or pinew_piold_drift_enabled or reweight_enabled
+        # Route drift: this pass runs at rollout weights, so its native
+        # top-k (``old_native_experts``) is the π_old baseline replayed by
+        # update passes for routing_drift/policy/*, and its own
+        # routing_drift/* counters are the pure rollout↔Actor numerical
+        # component (surfaced as routing_drift/numeric/*).
+        drift_metric_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
+            "drift_metric", False
+        )
+        if bypass_recomputing_logprobs and router_reference_enabled:
+            raise ValueError(
+                "Routing reweighting, RSPO and the π_new-vs-π_old drift log require recomputing old log probabilities "
+                "to cache old router probabilities."
+            )
         if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
             data = tq.kv_batch_get(
                 keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
@@ -1673,6 +1745,12 @@ class PPOTrainer(ABC):
         assert len(output) == len(batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
+        if router_reference_enabled:
+            fields.append("old_router_probs")
+        if drift_metric_enabled or router_reference_enabled:
+            fields.append("old_native_experts")
+        if reweight_enabled:
+            fields.append("routing_system_delta")
         if self.config.actor_rollout_ref.rollout.calculate_log_probs:
             fields.extend(["responses", "rollout_log_probs"])
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
@@ -1680,9 +1758,14 @@ class PPOTrainer(ABC):
         # 2. write old_log_probs and entropy back to TransferQueue
         data["old_log_probs"] = response_from_nested(data.pop("log_probs"), data["response_mask"])
         data["entropy"] = response_from_nested(data.pop("entropy"), data["response_mask"])
-        batch = tq.kv_batch_put(
-            keys=batch.keys, partition_id=batch.partition_id, fields=data.select("old_log_probs", "entropy")
-        )
+        output_fields = ["old_log_probs", "entropy"]
+        if router_reference_enabled:
+            output_fields.append("old_router_probs")
+        if drift_metric_enabled or router_reference_enabled:
+            output_fields.append("old_native_experts")
+        if reweight_enabled:
+            output_fields.append("routing_system_delta")
+        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data.select(*output_fields))
 
         data = DataProto(batch=data.to_padded_tensor())
 
@@ -1698,6 +1781,26 @@ class PPOTrainer(ABC):
             "actor/entropy": entropy_agg.detach().item(),
             # "perf/mfu/actor_infer": old_log_prob_mfu,
         }
+        if drift_metric_enabled:
+            # Same-weight rollout↔Actor numerical drift component; the worker
+            # returns its routing_drift/* ratios (per-micro-batch lists) via
+            # the meta extra_info. Reduce to scalars like the actor metrics.
+            worker_metrics = (output.extra_info or {}).get("metrics", {})
+            # BatchMeta collection stores one metrics dict per worker in a list.
+            # Match DataProto.concat's dict-of-lists format before reduction.
+            if isinstance(worker_metrics, list):
+                worker_metrics = list_of_dict_to_dict_of_list(worker_metrics)
+            old_log_prob_metrics.update(
+                reduce_metrics(
+                    {
+                        key.replace("/", "/numeric/", 1): value
+                        for key, value in worker_metrics.items()
+                        if key.startswith(
+                            ("router/", "routing_drift/", "mismatch_ratio_per_layer/", "overlap_ratio_per_layer/")
+                        )
+                    }
+                )
+            )
         metrics.update(old_log_prob_metrics)
 
         # 4. calculate rollout vs actor logprobs diff
@@ -1872,7 +1975,12 @@ class PPOTrainer(ABC):
         batch.extra_info.update(extra_info)
 
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)
-        output = rename_dict(output["metrics"], "actor/")
+
+        output = rename_dict(
+            output["metrics"],
+            "actor/",
+            skip_prefix=("router/", "routing_drift/gate_mass_regret"),
+        )
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
         metrics.update(actor_metrics)
@@ -1883,6 +1991,8 @@ class PPOTrainer(ABC):
         # 1. collect necessary fields from TransferQueue for computing metrics
         non_padding_mask = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
         fields = [
+            "uid",
+            "extra_fields",
             "prompts",
             "responses",
             "response_mask",
@@ -1903,6 +2013,44 @@ class PPOTrainer(ABC):
             accumulator=self._rollout_moe_lb_metrics_accumulator,
             kv_batch_get=tq.kv_batch_get,
         )
+
+        non_tensor_batch = {"uid": np.array(data.pop("uid").tolist(), dtype=object)}
+        extra_fields = data.pop("extra_fields").tolist()
+        # TMax records actual model turns separately from the two-sided
+        # conversation count. Aggregate only trajectories that provide them.
+        terminal_turns = [
+            extra["reward_extra_info"]["terminal_turns"]
+            for extra, valid in zip(extra_fields, non_padding_mask, strict=True)
+            if valid
+            and isinstance(extra, dict)
+            and isinstance(extra.get("reward_extra_info"), dict)
+            and extra["reward_extra_info"].get("terminal_turns") is not None
+        ]
+        if terminal_turns:
+            metrics.update(
+                {
+                    "training/terminal_turns/mean": float(np.mean(terminal_turns)),
+                    "training/terminal_turns/max": float(np.max(terminal_turns)),
+                    "training/terminal_turns/min": float(np.min(terminal_turns)),
+                }
+            )
+        # Rollout rewards live in extra_fields; colocated RM rewards are written
+        # back as top-level fields. Preserve accuracy before reward shaping.
+        outcomes = [
+            extra.get("reward_extra_info", {}).get("acc") if isinstance(extra, dict) else None for extra in extra_fields
+        ]
+        if self.reward_loop_manager.reward_loop_worker_handles is None:
+            try:
+                accuracy_data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["acc"])
+            except ValueError:
+                # Reward functions are not required to return accuracy.
+                pass
+            else:
+                outcomes = accuracy_data["acc"].tolist()
+        if any(value is not None for value in outcomes):
+            # Missing accuracy remains unknown, rather than being inferred from
+            # a potentially shaped or signed reward.
+            non_tensor_batch["acc"] = np.array(outcomes, dtype=object)
 
         num_turns = np.array(data.pop("num_turns").tolist())
         prompt_length = data["prompts"].offsets().diff()
@@ -1936,7 +2084,9 @@ class PPOTrainer(ABC):
             data["token_level_rewards"] = data["rm_scores"]
         data["prompt_length"] = prompt_length.float()
         data["response_length"] = response_length.float()
-        batch = DataProto(batch=data, meta_info={"global_token_num": global_token_num})
+        batch = DataProto(
+            batch=data, non_tensor_batch=non_tensor_batch, meta_info={"global_token_num": global_token_num}
+        )
         metrics_batch = batch.select_idxs(non_padding_mask) if non_padding_mask.any() else batch
         # Expose per-row turn counts under the V0 schema (agent_loop writes
         # ``__num_turns__`` into the non-tensor batch) so compute_data_metrics
@@ -1953,7 +2103,6 @@ class PPOTrainer(ABC):
                 moe_lb_metrics_interval=moe_lb_metrics_interval,
                 global_steps=global_steps,
                 accumulator=self._rollout_moe_lb_metrics_accumulator,
-                prefix="rollout/moe",
             )
         )
         metrics.update(compute_data_metrics(batch=metrics_batch, use_critic=self.use_critic))

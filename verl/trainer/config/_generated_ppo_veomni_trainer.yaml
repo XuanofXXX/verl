@@ -102,6 +102,9 @@ actor_rollout_ref:
     use_torch_compile: true
     kl_loss_coef: 0.001
     kl_loss_type: low_var_kl
+    n_clusters: 4
+    alpha: 1.0
+    vocab_size: 150000
     ppo_epochs: 1
     shuffle: false
     data_loader_seed: 42
@@ -158,6 +161,7 @@ actor_rollout_ref:
           steps: null
           stages: ${oc.select:global_profiler.global_tool_config.precision_debugger.stages,null}
           strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
+    moe_load_balance_metrics_interval: 0
     qat:
       enable: false
       mode: w4a16
@@ -476,6 +480,7 @@ actor_rollout_ref:
   hybrid_engine: true
   nccl_timeout: 600
 data:
+  enable_thinking: true
   tokenizer: null
   use_shm: false
   train_files: ~/data/rlhf/gsm8k/train.parquet
@@ -920,6 +925,7 @@ transfer_queue:
       local_buffer_size: 1073741824
       device_name: ''
 trainer:
+  math_reward_manager: false
   balance_batch: true
   total_epochs: 30
   total_training_steps: null
@@ -928,6 +934,8 @@ trainer:
   logger:
   - console
   - wandb
+  log_gpu_util: true
+  gpu_util_sample_interval: 5
   log_val_generations: 0
   rollout_data_dir: null
   validation_data_dir: null

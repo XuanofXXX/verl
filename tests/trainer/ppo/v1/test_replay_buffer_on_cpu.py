@@ -19,9 +19,11 @@ versions as ``global_steps - prompt_global_steps + 1``; ``drop`` and ``wait`` ap
 trainers.
 """
 
+import asyncio
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import pytest
@@ -359,7 +361,10 @@ def test_clear_groups_updates_active_snapshot(monkeypatch):
     rb._dapo_classification_cache[pid] = {dropped_uid: 0.0, kept_uid: None}
 
     cleared: list[set[str]] = []
-    monkeypatch.setattr(tq, "kv_clear", lambda *, keys, partition_id: cleared.append(set(keys)))
+    monkeypatch.setattr(
+        "verl.trainer.ppo.v1.replay_buffer.kv_clear_storage_first",
+        lambda *, keys, partition_id: cleared.append(set(keys)),
+    )
 
     rb._clear_groups(pid, {dropped_uid})
 
@@ -1284,5 +1289,44 @@ def test_wait_for_sampleable_replaces_groups_sample_would_have_evicted(tq_init, 
         # The replacement, not the evicted group, is what the following sample() sees.
         batch = _sample(rb, partition_id, batch_size=1, global_steps=5)
         assert _uids_of(batch.keys) == {refiller.produced_uids[0]}
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_v1_eviction_preserves_concurrent_rollout(tq_init, partition_id, monkeypatch):
+    """Pause a real storage delete while another rollout writes a finished group."""
+    old = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0])
+    new = PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 1.0])
+    _produce(partition_id, [old]).join_and_check()
+    rb = _make_rb(filter_groups_metric="acc", refill_fn=lambda _: None)
+    rb._sync_metadata_from_transfer_queue()
+    manager = tq.get_client().storage_manager
+    original_clear = manager._clear_single_storage_unit
+    started, resume = threading.Event(), threading.Event()
+
+    async def delayed_clear(*args, **kwargs):
+        started.set()
+        if not await asyncio.to_thread(resume.wait, 10):
+            raise TimeoutError("Test did not resume storage deletion")
+        return await original_clear(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(manager, "_clear_single_storage_unit", delayed_clear)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                deletion = executor.submit(rb._clear_groups, partition_id, {old.uid})
+                try:
+                    assert started.wait(10)
+                    _produce(partition_id, [new]).join_and_check()
+                finally:
+                    resume.set()
+                    deletion.result(timeout=15)
+        # Fetch the same field that failed in production, then classify with V1 DAPO.
+        data = tq.kv_batch_get(keys=new.trajectory_keys, partition_id=partition_id, select_fields=["extra_fields"])
+        assert len(data["extra_fields"]) == 2
+        rb._sync_metadata_from_transfer_queue()
+        assert old.uid not in rb.finished_keys[partition_id]
+        assert new.uid in rb.finished_keys[partition_id]
+        assert rb._dapo_filtered_keys(partition_id)[0] == set()
     finally:
         _clear_partition(partition_id)

@@ -804,14 +804,26 @@ class AgentLoopWorker:
             # sampled token is never forwarded, so its routing is missing).
             # input_ids is prompt+response (one longer). Align routed_experts
             # 1:1 with input_ids so the packed replay doesn't shift per-sample
-            # boundaries; the last token's logits never enter the loss (next-
-            # token shift), so the fill value (0) is irrelevant.
+            # boundaries. Use -1 as a sentinel so actor replay falls back to
+            # native routing for this token and diagnostics exclude it.
             valid_input_len = len(output.prompt_ids) + len(output.response_ids)
             if length == valid_input_len - 1:
-                fill = torch.zeros((1, layer_num, topk_num), dtype=experts_tensor.dtype, device=experts_tensor.device)
-                experts_tensor = torch.cat([experts_tensor, fill], dim=0)
+                fill = torch.full((1, layer_num, topk_num), -1, dtype=torch.int64, device=experts_tensor.device)
+                experts_tensor = torch.cat([experts_tensor.to(torch.int64), fill], dim=0)
                 length = length + 1
                 end_pos = min(start_pos + length, total_length)
+
+            # Allocate after the optional sentinel append so -1 remains signed
+            # rather than being silently converted to an unsigned expert id.
+            # Keep padding and the missing final-token route as the same -1
+            # sentinel.  They must never be interpreted as a real assignment
+            # to expert 0 by replay or load-balance diagnostics.
+            routed_experts = torch.full(
+                (1, total_length, layer_num, topk_num),
+                -1,
+                dtype=experts_tensor.dtype,
+                device=experts_tensor.device,
+            )
 
             # Add boundary checks for robustness
             if start_pos < 0 or end_pos > total_length:
@@ -1153,6 +1165,9 @@ class AgentLoopWorker:
             meta_info = {"metrics": metrics, "reward_extra_keys": reward_extra_keys}
         else:
             meta_info = {"metrics": metrics}
+        # These fields are optional per trajectory and hence per worker chunk.
+        # Let the manager align only extras, keeping required batch fields strict.
+        meta_info["agent_extra_fields_keys"] = sorted(extra_fields)
 
         return DataProto(
             batch=batch,
@@ -1264,6 +1279,10 @@ class AgentLoopManager:
                 for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
             ]
         )
+        extra_keys = set().union(*(item.meta_info.pop("agent_extra_fields_keys", []) for item in outputs))
+        for item in outputs:
+            for key in extra_keys - item.non_tensor_batch.keys():
+                item.non_tensor_batch[key] = np.full(len(item), None, dtype=object)
         output = DataProto.concat(outputs)
 
         # calculate performance metrics

@@ -189,6 +189,8 @@ class ActorConfig(BaseConfig):
     engine: BaseConfig = field(default_factory=BaseConfig)
     rollout_n: int = MISSING  # must be override by sampling config
     model_config: HFModelConfig = field(default_factory=BaseConfig)
+    # Interval (in global steps) at which to log training-side MoE load-balance
+    # metrics (actor/moe/max_vio, min_vio, mean_max_vio, mean_min_vio). 0 = off.
     moe_load_balance_metrics_interval: int = 0
 
     # Store global batch info for loss aggregation:

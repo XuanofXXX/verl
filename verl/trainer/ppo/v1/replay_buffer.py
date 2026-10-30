@@ -22,6 +22,7 @@ from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
 from verl.utils.skip import SkipManager
+from verl.utils.transferqueue_cleanup import kv_clear_storage_first
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -244,7 +245,7 @@ class ReplayBuffer:
             return
 
         trajectory_keys = {key for key in self.partitions[partition_id] if key.split("_")[0] in uids}
-        tq.kv_clear(
+        kv_clear_storage_first(
             partition_id=partition_id,
             keys=[*uids, *trajectory_keys],
         )
@@ -394,7 +395,7 @@ class ReplayBuffer:
     def _materialize_batch(
         self, partition_id: str, selected_prompt_uids: list[str], partition_snapshot: dict[str, dict]
     ) -> KVBatchMeta:
-        tq.kv_clear(partition_id=partition_id, keys=selected_prompt_uids)
+        kv_clear_storage_first(partition_id=partition_id, keys=selected_prompt_uids)
 
         keys, tags = [], []
         selected = set(selected_prompt_uids)

@@ -59,14 +59,19 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
-def _with_routing_replay_flag(enabled: bool):
-    """Decorator to set 'enable_routing_replay' flag on the data TensorDict."""
+def _with_routing_replay_flag(enabled: bool, observe_drift: bool = False):
+    """Set router replay and optional observe-only drift flags on a batch."""
 
     def decorator(func):
         @functools.wraps(func)
         def wrapper(self, data: TensorDict, *args, **kwargs):
             if self.enable_routing_replay:
                 tu.assign_non_tensor_data(data, "enable_routing_replay", enabled)
+            # Observe-only drift needs the vLLM routes carried by the batch.
+            # Without them there is nothing to compare, so leave native
+            # routing entirely untouched rather than failing the actor update.
+            if observe_drift and self.enable_routing_observation and "routed_experts" in data:
+                tu.assign_non_tensor_data(data, "observe_routing_drift", True)
             return func(self, data, *args, **kwargs)
 
         return wrapper
@@ -463,6 +468,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self, config: DictConfig, role: str, distillation_config: Optional[DistillationConfig] = None, **kwargs
     ):
         Worker.__init__(self)
+
+        if os.environ.get("VERL_DEBUGPY") == "1":
+            import debugpy
+
+            _dbg_rank = int(os.environ.get("VERL_DEBUGPY_RANK", "0"))
+            _dbg_port = int(os.environ.get("VERL_DEBUGPY_PORT", "5678"))
+            if int(getattr(self, "rank", 0)) == _dbg_rank:
+                logging.getLogger(__name__).warning(
+                    f"[debugpy] worker rank={self.rank} waiting for VSCode attach on port {_dbg_port}"
+                )
+                debugpy.listen(_dbg_port)
+                debugpy.wait_for_client()
+
         self.config = config
         self.distillation_config = distillation_config
         self.distillation_enabled = is_distillation_enabled(distillation_config)
@@ -503,6 +521,23 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         else:
             rr_mode = "disabled"
         self.enable_routing_replay = rr_mode != "disabled"
+        # Metrics and loss corrections share the same native-routing observation path.
+        self.enable_routing_observation = (
+            actor_strategy == "megatron"
+            and rr_mode == "disabled"
+            and (
+                self.config.actor.megatron.router_replay.drift_metric
+                or self.config.actor.megatron.router_replay.rspo_enabled
+                or self.config.actor.megatron.router_replay.regret_is_enabled
+                or self.config.actor.megatron.router_replay.token_dropout_enabled
+                or self.config.actor.megatron.router_replay.pinew_piold_drift_enabled
+                or (
+                    self.config.actor.megatron.router_replay.get("routing_reweight", {}).get("enabled", False)
+                    and self.config.actor.megatron.router_replay.get("routing_reweight", {}).get("mode", "none")
+                    != "none"
+                )
+            )
+        )
 
         # Keep the raw (un-dataclassed) role profiler config so the inner actor
         # TrainingWorker can build a matching DistProfiler in init_model. Its stages then
@@ -699,7 +734,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
-    @_with_routing_replay_flag(enabled=True)
+    @_with_routing_replay_flag(enabled=True, observe_drift=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
         output = self.actor.infer_batch(data)
 
@@ -709,7 +744,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     # scheduled=True: this stage iterates over update mini-batches, so in discrete mode its trace
     # is the one a torch.profiler.schedule sub-samples (other stages stay full).
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
-    @_with_routing_replay_flag(enabled=True)
+    @_with_routing_replay_flag(enabled=True, observe_drift=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
         output = self.actor.train_mini_batch(data=data)
         return output.cpu() if output is not None else None

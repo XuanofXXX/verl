@@ -109,6 +109,24 @@ pad_to_length_bucket: 512
 # Whether to use Megatron-FSDP (Zero-3 sharding)
 use_megatron_fsdp: False
 
+# Per-module parameter, unscaled/pre-clip gradient, and actual FP32 optimizer
+# update statistics. 0 disables collection; otherwise log the first update and
+# every Nth optimizer update. Lists match global module names with globs;
+# [] disables an individual family. Defaults exclude attention/embedding/head.
+# Only update_metrics_include modules retain exact optimizer snapshots on CPU.
+parameter_metrics_interval: 0
+parameter_metrics_include: ['*.mlp', '*.mlp.*']
+gradient_metrics_include: ['*.mlp', '*.mlp.*']
+update_metrics_include: ['*.mlp', '*.mlp.*']
+parameter_metrics_chunk_size: 1048576
+
+# Primary module outputs during actor training, before backward/recomputation.
+# Only detached scalar moments survive each hook; no activation snapshots.
+# Covers all observed elements (including padding/parallel replicas). L1/L2
+# scale with observed element count. No old-logprob/evaluation collection.
+hidden_state_metrics_interval: 0
+hidden_state_metrics_include: ['*.mlp']
+
 # whether to use forward only
 forward_only: False
 
@@ -134,6 +152,59 @@ router_replay:
   # File path to load recorded routing decisions for replay
   # Required when mode is 'replay'
   replay_file: null
+
+  # Whether to compute vLLM↔Megatron routing drift metrics. With mode=disabled
+  # this is observe-only and does not change Megatron's native routing.
+  # Emits routing_drift/* (aggregate), routing_drift/numeric/* (same-weight
+  # rollout↔Actor component) and routing_drift/policy/* (π_old↔π_new
+  # component; requires old-logprob recompute, no bypass_mode).
+  drift_metric: false
+
+  # Router-Shift Policy Optimization (arXiv:2510.23027). Cache the old
+  # probabilities on Megatron-old native experts and rescale the policy ratio
+  # before clipping. Requires rollout routing capture and old-logprob recompute.
+  # New correction uses the existing RSPO importance-ratio interface once.
+  # gamma_min floors only the policy factor; system severity remains unbounded.
+  routing_reweight:
+    _target_: verl.workers.config.engine.RoutingReweightConfig
+    enabled: false
+    mode: none
+    system_alpha: 1.0
+    policy_beta: 1.0
+    policy_anchor: megatron_old
+    gamma_min: null
+
+  rspo_enabled: false
+
+  # Lower-bound floor for the detached router-shift ratio (paper default: 0.8).
+  rspo_gamma_min: 0.8
+
+  # Token-level PPO reweighting: exp(-lambda * abs(sum_layer regret)).
+  # With PP > 1, each stage sends its local sum to the final stage.
+  regret_is_enabled: false
+
+  # Lambda in the regret weight.
+  regret_is_lambda: 0.01
+
+  # Lower bound for the regret weight.
+  regret_is_min_weight: 0.05
+
+  # Token dropout: drop (weight 0) response tokens whose top-k expert set
+  # mismatches the rollout routing on a sufficient fraction of MoE layers.
+  # Mutually exclusive with regret_is_enabled.
+  token_dropout_enabled: false
+
+  # Drop a token only when the fraction of mismatching MoE layers (of all
+  # MoE layers) exceeds this ratio. 0.0 = any mismatching layer drops the
+  # token (strict; near-total drop on deep all-MoE models).
+  token_dropout_max_layer_mismatch_ratio: 0.0
+
+  # Log the router drift between the updating policy (π_new) and the frozen
+  # old policy (π_old) on the old activated top-k experts (Eq. 5-7 of
+  # arXiv:2510.23027) without touching the loss. Requires the same batch
+  # payloads as RSPO (rollout routing capture + old-logprob recompute).
+  # Mutually exclusive with regret_is_enabled and token_dropout_enabled.
+  pinew_piold_drift_enabled: false
 
 # QAT (Quantization-Aware Training) configuration
 qat:

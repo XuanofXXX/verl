@@ -400,8 +400,9 @@ async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
     assert internal.routed_experts.dtype == torch.int16
     assert internal.routed_experts.shape == (1, 8, 2, 1)
     torch.testing.assert_close(internal.routed_experts[:, 2:6], expected)
-    assert torch.count_nonzero(internal.routed_experts[:, :2]) == 0
-    assert torch.count_nonzero(internal.routed_experts[:, 6:]) == 0
+    # Padding has no routing assignment and must not count as expert zero.
+    assert (internal.routed_experts[:, :2] == -1).all()
+    assert (internal.routed_experts[:, 6:] == -1).all()
 
 
 class _FakeTokenizerCustomPad:
@@ -458,3 +459,52 @@ async def test_agent_loop_pad_token_ids_empty_with_non_zero_pad_id():
     # attention_mask should be all zeros
     expected_attention_mask = torch.zeros((1, 8), dtype=torch.long)
     torch.testing.assert_close(result["attention_mask"], expected_attention_mask)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_worker_first", [False, True])
+async def test_manager_concats_workers_with_and_without_tool_metrics(tool_worker_first):
+    """Exercise worker postprocessing AND manager concat, including sparse extras."""
+    from types import SimpleNamespace
+
+    from verl import DataProto
+    from verl.experimental.agent_loop.agent_loop import AgentLoopManager
+
+    worker = object.__new__(AgentLoopWorker)
+    worker.reward_loop_worker_handles = [object()]
+    outputs = []
+    for extras in ({}, {"codecontests_queue_seconds": 0.25, "codecontests_tool_calls": 1}):
+        internal = _to_internal(
+            output_prompt_ids=[101],
+            output_response_ids=[11],
+            output_response_mask=[1],
+            metrics=AgentLoopMetrics(),
+            extra_fields=extras,
+            num_turns=1,
+            prompt_len=2,
+            response_len=2,
+        )
+        internal.reward_score = 1.0
+        internal.extra_fields["reward_extra_info"] = {"acc": 1.0}
+        outputs.append(worker._postprocess([internal], validate=False))
+    if tool_worker_first:
+        outputs.reverse()
+
+    class FakeWorker:
+        def __init__(self, result):
+            async def remote(chunk):
+                assert len(chunk) == 1
+                return result
+
+            self.generate_sequences = SimpleNamespace(remote=remote)
+
+    manager = object.__new__(AgentLoopManager)
+    manager.agent_loop_workers = [FakeWorker(result) for result in outputs]
+    prompts = DataProto.from_dict(tensors={"dummy_tensor": torch.zeros((2, 1))})
+    result = await manager.generate_sequences(prompts)
+    expected = [0.25, None] if tool_worker_first else [None, 0.25]
+    assert result.non_tensor_batch["codecontests_queue_seconds"].tolist() == expected
+    assert result.non_tensor_batch["acc"].tolist() == [1.0, 1.0]
+    assert result.batch["rm_scores"].sum().item() == 2.0
+    assert result.meta_info["reward_extra_keys"] == ["acc"]
+    assert "agent_extra_fields_keys" not in result.meta_info

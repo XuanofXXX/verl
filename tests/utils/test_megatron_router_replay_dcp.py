@@ -74,6 +74,8 @@ def test_router_record_and_replay_use_dynamic_cp_size(monkeypatch):
 
     target = {}
     router.set_target_indices = lambda indices, replay_mask=None: target.update(indices=indices, mask=replay_mask)
+    router.set_drift_layer_idx = lambda layer_idx: target.update(layer_idx=layer_idx)
+    router.set_native_baseline_indices = lambda indices: target.update(baseline=indices)
     router_utils.set_router_replay_data(recorded[0], None, config, local_cp_size=2)
 
     assert calls == [2, 2, 2]

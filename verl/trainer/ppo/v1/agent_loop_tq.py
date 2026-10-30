@@ -31,12 +31,12 @@ from verl.experimental.agent_loop import (
     AgentLoopWorker,
     get_trajectory_info,
 )
-from verl.utils.ray_utils import auto_await
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 from verl.trainer.ppo.metric_utils import (
     compute_per_trajectory_moe_load_counts,
     infer_rollout_moe_num_experts,
 )
+from verl.utils.ray_utils import auto_await
+from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -202,12 +202,17 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             # sampled token is never forwarded, so its routing is missing).
             # input_ids is prompt+response (one longer). Align routed_experts
             # 1:1 with input_ids so the packed replay doesn't shift per-sample
-            # boundaries; the last token's logits never enter the loss (next-
-            # token shift), so the fill value (0) is irrelevant.
+            # boundaries. Use -1 as a sentinel so actor replay falls back to
+            # native routing for this token and diagnostics exclude it.
             rte = field.get("routed_experts", None)
-            if rte is not None and isinstance(rte, torch.Tensor) and rte.shape[0] == input_ids.shape[0] - 1:
-                fill = torch.zeros((1, *rte.shape[1:]), dtype=rte.dtype, device=rte.device)
-                field["routed_experts"] = torch.cat([rte, fill], dim=0)
+            if rte is not None:
+                # vLLM may surface routes as either a Tensor or an ndarray.
+                # Normalize here so both paths use the signed -1 sentinel.
+                rte = torch.as_tensor(rte)
+                if rte.shape[0] == input_ids.shape[0] - 1:
+                    fill = torch.full((1, *rte.shape[1:]), -1, dtype=torch.int64, device=rte.device)
+                    rte = torch.cat([rte.to(torch.int64), fill], dim=0)
+                field["routed_experts"] = rte
 
             # Pre-compute per-trajectory MoE load counts on the rollout side so the
             # controller metric path fetches this tiny [num_layers, num_experts]

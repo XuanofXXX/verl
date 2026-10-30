@@ -629,6 +629,8 @@ def apply_patch_megatron_recomputation_backward():
     import megatron.core.tensor_parallel.random as rd
     import torch
 
+    from verl.utils.megatron.router_replay_patch import suspend_routing_observation
+
     _fork_rng = rd._fork_rng
     _set_all_rng_states = rd._set_all_rng_states
     detach_variable = rd.detach_variable
@@ -651,7 +653,7 @@ def apply_patch_megatron_recomputation_backward():
             # Compute the forward pass.
             detached_inputs = detach_variable(inputs)
 
-            with torch.enable_grad():
+            with torch.enable_grad(), suspend_routing_observation():
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):

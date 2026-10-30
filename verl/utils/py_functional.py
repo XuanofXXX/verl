@@ -166,12 +166,13 @@ def union_two_dict(dict1: dict, dict2: dict):
     return dict1
 
 
-def rename_dict(data: dict, prefix: str = "") -> dict:
+def rename_dict(data: dict, prefix: str = "", skip_prefix: str | tuple[str, ...] | None = None) -> dict:
     """Add a prefix to all the keys in the data dict if it's name is not started with prefix
 
     Args:
         data: a dictionary
         prefix: prefix
+        skip_prefix: keys starting with this prefix are copied through unchanged
 
     Returns:
         dictionary with modified name
@@ -179,8 +180,13 @@ def rename_dict(data: dict, prefix: str = "") -> dict:
     """
     new_data = {}
     for key, val in data.items():
-        new_key = f"{prefix}{key}" if not key.startswith(prefix) else key
-        new_data[new_key] = val
+        if skip_prefix is not None and key.startswith(skip_prefix):
+            new_data[key] = val
+        elif "/" in key:
+            new_data[key] = val
+        else:
+            new_key = f"{prefix}{key}" if not key.startswith(prefix) else key
+            new_data[new_key] = val
     return new_data
 
 

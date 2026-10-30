@@ -15,6 +15,7 @@
 import inspect
 import logging
 import os
+from contextlib import nullcontext
 from functools import partial
 from typing import Any, Callable, ContextManager, Iterator
 
@@ -42,18 +43,33 @@ from verl.utils.dynamic_cp_scheduler import (
     get_megatron_dynamic_cp_scheduler_cls,
     postprocess_dynamic_cp_batch,
 )
+from verl.utils.megatron.hidden_state_metrics import HiddenStateMetricsCollector
+from verl.utils.megatron.parameter_metrics import ParameterMetricsCollector, megatron_unique_parameter
 from verl.utils.megatron.pipeline_parallel import make_batch_generator
-from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction, apply_router_replay_patch
+from verl.utils.megatron.router_replay_patch import (
+    RouterReplay,
+    RouterReplayAction,
+    apply_router_replay_patch,
+    compute_routing_reweight,
+    compute_rspo_weights,
+)
 from verl.utils.megatron.router_replay_utils import (
     RouterReplayHelper,
     align_r3_router_replay_data,
     build_r3_replay_mask,
+    format_drift_metrics,
+    gather_and_clear_drift_stats,
+    is_moe_layer,
+    iter_model_routers,
     merge_nested_router_maps,
     merge_router_topk_indices,
+    merge_router_topk_probs,
     pp_gather,
     reorder_and_merge_vpp_layers,
+    restore_router_token_values,
     set_model_router_replay_action,
     set_router_replay_data,
+    split_routing_reference,
 )
 from verl.utils.megatron.tensor_parallel import (
     vocab_parallel_entropy,
@@ -74,9 +90,11 @@ from verl.utils.megatron_utils import (
     register_megatron_training_hooks,
     unwrap_model,
 )
+from verl.utils.metric import AggregationType, Metric
 from verl.utils.model import extract_multi_modal_inputs, load_mcore_dist_weights
 from verl.utils.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
+from verl.workers.utils.padding import response_from_nested
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
@@ -135,7 +153,9 @@ def _check_dcp_unsupported_features(engine_config, model_config, tf_config=None,
             raise NotImplementedError("Dynamic CP does not support distillation")
 
 
-def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: torch.Tensor) -> None:
+def _attach_dcp_recorded_routes(
+    losses_reduced: list[dict], layers_topk_idx: torch.Tensor, output_key: str = "routed_experts"
+) -> None:
     """Attach recorded routes to DCP micro-batches without dropping or inventing samples."""
     recorded_routes = list(layers_topk_idx.unbind())
     cursor = 0
@@ -149,7 +169,7 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
                 "DCP router replay produced fewer route tensors than scheduled samples: "
                 f"need {end}, got {len(recorded_routes)}"
             )
-        micro_output.setdefault("model_output", {})["routed_experts"] = torch.nested.as_nested_tensor(
+        micro_output.setdefault("model_output", {})[output_key] = torch.nested.as_nested_tensor(
             recorded_routes[cursor:end], layout=torch.jagged
         )
         cursor = end
@@ -208,10 +228,64 @@ class MegatronEngine(BaseEngine):
 
         # Router replay configuration for MoE models
         self.enable_routing_replay = self.engine_config.router_replay.mode != "disabled"
+        self.enable_regret_is = self.engine_config.router_replay.regret_is_enabled
+        self.enable_rspo = self.engine_config.router_replay.rspo_enabled
+        self.routing_reweight = self.engine_config.router_replay.routing_reweight
+        self.enable_routing_reweight = self.routing_reweight.active
+        if self.enable_regret_is and self.engine_config.router_replay.mode == "R2":
+            raise ValueError(
+                "router_replay.regret_is_enabled is incompatible with router_replay.mode='R2'. "
+                "Use mode='disabled' for observe-only native routing, or mode='R3' to replay rollout routes."
+            )
+        # Token dropout is the hard-threshold counterpart of REIS: it shares
+        # the same per-token signal collection and PP transport, so the
+        # config-level mutual exclusion is the only guard needed here.
+        self.enable_token_dropout = self.engine_config.router_replay.token_dropout_enabled
+        # Logging-only router drift between π_new (actor update) and π_old
+        # (frozen compute_log_prob pass) on the old activated experts. Reuses
+        # RSPO's Eq. (5) signal without touching the loss.
+        self.enable_pinew_piold_drift = self.engine_config.router_replay.pinew_piold_drift_enabled
+        # Total MoE layer count of the full model (not the PP-local chunk),
+        # used to normalize the summed per-layer mismatch count into a ratio.
+        # Computed lazily because ``self.tf_config`` is finalized by
+        # ``make_megatron_module`` after ``__init__``.
+        self._num_moe_layers: int | None = None
+        if self.enable_token_dropout and self.engine_config.router_replay.mode == "R2":
+            raise ValueError(
+                "router_replay.token_dropout_enabled is incompatible with router_replay.mode='R2'. "
+                "Use mode='disabled' for observe-only native routing, or mode='R3' to replay rollout routes."
+            )
+        # Disabled mode obtains rollout routes only for comparison; the actor
+        # still follows native routing during its forward and backward pass.
+        self.enable_routing_observation = self.engine_config.router_replay.mode == "disabled" and (
+            self.engine_config.router_replay.drift_metric
+            or self.enable_rspo
+            or self.enable_regret_is
+            or self.enable_token_dropout
+            or self.enable_pinew_piold_drift
+            or self.enable_routing_reweight
+        )
+        # PP regret transport is per ``forward_backward_batch`` invocation.
+        # It is initialized immediately before invoking Megatron's schedule.
+        # The transport is an asymmetric isend/recv on Megatron's tp-pp group
+        # (``mpu.get_model_parallel_group()``) — see
+        # ``_exchange_pipeline_token_regret`` for why this is the only safe
+        # exchange point and why no ad-hoc process group may be used.
+        self._pipeline_regret_send_works: list[object] = []
+        self._pipeline_regret_send_tensors: list[torch.Tensor] = []
+        self._pipeline_regret_last_stage_queue: list[torch.Tensor] = []
+        # True only while the forward-only old-logprob pass captures the
+        # π_old native top-k for the policy-drift baseline.
+        self._native_baseline_active = False
+        if (
+            self.enable_rspo or self.enable_regret_is or self.enable_token_dropout or self.enable_pinew_piold_drift
+        ) and torch.distributed.is_initialized():
+            self._warm_up_regret_transport()
         logger.info(f"enable_routing_replay in MegatronEngine: {self.enable_routing_replay}")
-        if self.enable_routing_replay:
+        if self.enable_routing_replay or self.enable_routing_observation:
             apply_router_replay_patch()
             self.mini_layer_topk_idx_list = []
+            self.mini_layer_topk_prob_list = []
         # Apply checkpoint patch for MoE models
         from verl.utils.device import is_cuda_available, is_npu_available
 
@@ -353,7 +427,7 @@ class MegatronEngine(BaseEngine):
             csa_compress_ratios = getattr(provider, "csa_compress_ratios", None)
             if csa_compress_ratios is not None:
                 provider_overrides["csa_compress_ratios"] = csa_compress_ratios[: provider.num_layers]
-        if self.enable_routing_replay:
+        if self.enable_routing_replay or self.enable_routing_observation:
             if hasattr(provider, "moe_enable_routing_replay"):
                 provider_overrides["moe_enable_routing_replay"] = True
             else:
@@ -447,6 +521,26 @@ class MegatronEngine(BaseEngine):
             peft_config=self.model_config.get("lora", None),
         )
         self.tf_config = updated_tf_config
+        has_moe = not self.routing_reweight.active or (
+            bool(getattr(self.tf_config, "num_moe_experts", None))
+            and any(is_moe_layer(self.tf_config, i) for i in range(self.tf_config.num_layers))
+        )
+        if not has_moe:
+            self.enable_routing_reweight = False
+            if self.routing_reweight.active:
+                self.enable_routing_replay = False
+            if not any(
+                (
+                    self.engine_config.router_replay.drift_metric,
+                    self.enable_rspo,
+                    self.enable_regret_is,
+                    self.enable_token_dropout,
+                    self.enable_pinew_piold_drift,
+                )
+            ):
+                self.enable_routing_observation = False
+        if self.enable_routing_reweight and torch.distributed.is_initialized():
+            self._warm_up_regret_transport()
         print(f"module: {len(module)}")
 
         if self.engine_config.use_dist_checkpointing:
@@ -454,7 +548,11 @@ class MegatronEngine(BaseEngine):
                 module, self.engine_config.dist_checkpointing_path, is_value_model=self.is_value_model
             )
         else:
-            allowed_mismatched_params = ["output_layer.weight"] if self.is_value_model else []
+            # A VLM's value head lives inside language_model, while a text-only
+            # model owns it directly. Both retain their freshly initialized head.
+            allowed_mismatched_params = (
+                ["output_layer.weight", "language_model.output_layer.weight"] if self.is_value_model else []
+            )
             self.bridge.load_hf_weights(
                 module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
             )
@@ -634,6 +732,33 @@ class MegatronEngine(BaseEngine):
             # if use distributed optimizer, zero grad buffer will be handled by optimizer
             chunk.zero_grad_buffer()
 
+    def train_batch(self, data: TensorDict, loss_function: Callable) -> Any:
+        """Attach selected optimizer/module-output diagnostics to worker metrics."""
+        step = getattr(self, "_parameter_metrics_step", 0) + 1
+        interval = self.engine_config.hidden_state_metrics_interval
+        collect = interval > 0 and (step == 1 or step % interval == 0)
+        collector = (
+            HiddenStateMetricsCollector(
+                self.module,
+                include=self.engine_config.hidden_state_metrics_include,
+                chunk_size=self.engine_config.parameter_metrics_chunk_size,
+                device=get_megatron_module_device(self.module),
+            )
+            if collect and self.engine_config.hidden_state_metrics_include
+            else None
+        )
+        self._hidden_state_metrics_collector = collector
+        try:
+            with collector if collector is not None else nullcontext():
+                outputs = super().train_batch(data, loss_function)
+            hidden_metrics = collector.finish() if collector is not None else {}
+        finally:
+            self._hidden_state_metrics_collector = None
+        if self.is_mp_src_rank_with_outputs():
+            outputs["metrics"].update(self._optimizer_step_metrics)
+            outputs["metrics"].update(hidden_metrics)
+        return outputs
+
     def optimizer_step(self):
         """
         Perform an optimization step to update model parameters based on accumulated gradients.
@@ -656,7 +781,38 @@ class MegatronEngine(BaseEngine):
 
         reset_model_temporary_tensors(self.tf_config, self.module)
 
-        update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        interval = self.engine_config.parameter_metrics_interval
+        step = getattr(self, "_parameter_metrics_step", 0) + 1
+        self._parameter_metrics_step = step
+        self._optimizer_step_metrics = {}
+        collect = interval > 0 and (step == 1 or step % interval == 0)
+        collector = (
+            ParameterMetricsCollector(
+                self.module,
+                self.optimizer,
+                include=self.engine_config.parameter_metrics_include,
+                gradient_include=self.engine_config.gradient_metrics_include,
+                update_include=self.engine_config.update_metrics_include,
+                chunk_size=self.engine_config.parameter_metrics_chunk_size,
+                is_unique=megatron_unique_parameter,
+                device=get_megatron_module_device(self.module),
+            )
+            if collect
+            and any(
+                (
+                    self.engine_config.parameter_metrics_include,
+                    self.engine_config.gradient_metrics_include,
+                    self.engine_config.update_metrics_include,
+                )
+            )
+            else None
+        )
+        # prepare_grads is invoked exactly once by Megatron's own step. The
+        # observer runs after reduce-scatter/unscaling and before clipping.
+        with collector.observe() if collector is not None else nullcontext():
+            update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        if collector is not None and update_successful:
+            self._optimizer_step_metrics = collector.finish()
 
         if update_successful:
             # allgather already execute in optimizer.step in new megatron
@@ -880,6 +1036,8 @@ class MegatronEngine(BaseEngine):
         n_micro_batch = len(micro_batches)
 
         enable_routing_replay = tu.get_non_tensor_data(data, key="enable_routing_replay", default=False)
+        if self.routing_reweight.active and not self.enable_routing_reweight:
+            enable_routing_replay = False
         record_r2_routes = (
             enable_routing_replay
             and forward_only
@@ -908,13 +1066,81 @@ class MegatronEngine(BaseEngine):
             logits_processor_func=loss_function,
             postprocess_micro_batch_func=postprocess_micro_batch_func,
         )
+        hidden_collector = getattr(self, "_hidden_state_metrics_collector", None)
+        if hidden_collector is not None:
+            # The scheduler invokes this wrapper only for original forwards.
+            # Backward checkpoint recomputation runs with recording disabled.
+            forward_step = hidden_collector.wrap_forward_step(forward_step)
 
+        observe_drift = tu.get_non_tensor_data(data, key="observe_routing_drift", default=False)
+        if self.enable_routing_reweight:
+            if "routed_experts" not in data:
+                raise ValueError("routing_reweight requires rollout routed_experts and old-logprob recomputation")
+            if getattr(self.tf_config, "moe_router_score_function", "softmax") != "softmax":
+                raise ValueError("routing_reweight currently requires a softmax MoE router")
+        elif self.routing_reweight.active and not self.enable_routing_reweight:
+            observe_drift = False
+        # Drift is collected during replay, or in disabled-mode observe-only
+        # operation. R2 RECORD does not have vLLM routes to compare.
+        drift_enabled = (enable_routing_replay or observe_drift) and self.engine_config.router_replay.drift_metric
+        # Only collect weights for actor-loss calls.  Forward-only log-prob
+        # calls have no loss callback that can consume the PP payload.
+        # Covers both REIS (soft regret weight) and token dropout (hard 0/1
+        # mismatch weight); the mode switch is set alongside the flag. The
+        # π_new-vs-π_old drift log shares this path (RSPO's Eq. (5) signal,
+        # logging only).
+        routing_signal_enabled = (
+            (enable_routing_replay or observe_drift)
+            and (
+                self.enable_rspo
+                or self.enable_regret_is
+                or self.enable_token_dropout
+                or self.enable_pinew_piold_drift
+                or self.enable_routing_reweight
+            )
+            and loss_function is not None
+        )
+        # RSPO and the π_new-vs-π_old drift log both need the frozen pass to
+        # cache the old-policy router probabilities on the old experts.
+        router_reference_enabled = (
+            (self.enable_rspo or self.enable_pinew_piold_drift or self.enable_routing_reweight)
+            and forward_only
+            and loss_function is None
+        )
         if enable_routing_replay:
             # Set to REPLAY mode: for R3 mode or actor update phase in R2 mode
             RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
             if record_r2_routes:
                 # In R2 mode, forward_only calls (e.g., compute_log_probs) need to record routing information
                 RouterReplay.set_global_router_replay_action(RouterReplayAction.RECORD)
+                # RECORD mode records Megatron's own routing — drift comparison
+                # against vLLM's routing is not applicable here.
+                drift_enabled = False
+        elif observe_drift:
+            RouterReplay.set_global_router_replay_action(RouterReplayAction.OBSERVE)
+        # Observation is also used by loss corrections; it must not implicitly
+        # enable metric collection when router_replay.drift_metric is disabled.
+        RouterReplay.set_drift_metric_enabled(drift_enabled)
+        if self.enable_routing_reweight:
+            for _, router in iter_model_routers(self.module):
+                router.routing_reweight_config = self.routing_reweight
+        if routing_signal_enabled:
+            RouterReplay.set_regret_collection_enabled(True)
+            RouterReplay.set_token_dropout_mode(self.enable_token_dropout)
+            RouterReplay.set_rspo_mode(self.enable_rspo)
+            RouterReplay.set_pinew_piold_mode(self.enable_pinew_piold_drift)
+            self._start_pipeline_regret_exchange()
+        if router_reference_enabled:
+            RouterReplay.set_old_probs_collection_enabled(True)
+        self._collect_rspo_reference_active = router_reference_enabled
+        # On the forward-only old-logprob pass the actor weights are
+        # identical to rollout, so its native top-k is the π_old baseline.
+        # Record it and ship it through the batch as ``old_native_experts``;
+        # update passes use it for the RSPO/policy anchor as well as native
+        # routing drift metrics. The loss anchor must survive with metrics off.
+        self._native_baseline_active = (drift_enabled or router_reference_enabled) and forward_only
+        if self._native_baseline_active:
+            RouterReplay.set_native_baseline_capture_enabled(True)
 
         # batch should be a list of batches inside micro-batches
         batch_generator = make_batch_generator(micro_batches, vpp_size=len(self.module))
@@ -930,6 +1156,11 @@ class MegatronEngine(BaseEngine):
             micro_batch_size=1,  # the communication shape is obtained via p2p comm
             forward_only=forward_only,
         )
+        self._collect_rspo_reference_active = False
+        native_baseline_active = self._native_baseline_active
+        self._native_baseline_active = False
+        if native_baseline_active:
+            RouterReplay.set_native_baseline_capture_enabled(False)
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
@@ -941,9 +1172,9 @@ class MegatronEngine(BaseEngine):
                     losses_reduced[0]["metrics"] = {}
                 losses_reduced[0]["metrics"].update(metrics)
 
-        if record_r2_routes:
+        if record_r2_routes or native_baseline_active:
             if not self.mini_layer_topk_idx_list:
-                raise RuntimeError("R2 RECORD completed without capturing any router routes.")
+                raise RuntimeError("Router capture completed without recording any routes.")
             if self.tf_config.virtual_pipeline_model_parallel_size is not None:
                 # config = self.actor_module[0].module.module.config
                 vp_size = len(self.module)
@@ -964,7 +1195,36 @@ class MegatronEngine(BaseEngine):
                 # This rank only recorded routes for its scheduled samples, in
                 # micro-batch order. Hand them per micro-batch to the leader
                 # collection below, which restores the original sample order.
-                _attach_dcp_recorded_routes(losses_reduced, layers_topk_idx)
+                if record_r2_routes:
+                    _attach_dcp_recorded_routes(losses_reduced, layers_topk_idx)
+                if native_baseline_active:
+                    _attach_dcp_recorded_routes(losses_reduced, layers_topk_idx, output_key="old_native_experts")
+
+        if router_reference_enabled:
+            if self.tf_config.virtual_pipeline_model_parallel_size is not None:
+                vp_size = len(self.module)
+                old_router_probs = reorder_and_merge_vpp_layers(
+                    self.mini_layer_topk_prob_list,
+                    n_micro_batch,
+                    vp_size,
+                    self.tf_config.microbatch_group_size_per_vp_stage,
+                    dtype=None,
+                )
+            else:
+                old_router_probs = merge_nested_router_maps(self.mini_layer_topk_prob_list, dtype=None)
+            self.mini_layer_topk_prob_list = []
+            old_router_probs = pp_gather(old_router_probs, self.tf_config)
+            use_dynamic_bsz = tu.get_non_tensor_data(data=data, key="use_dynamic_bsz", default=True)
+            if use_dynamic_bsz and indices is not None:
+                old_router_probs = restore_dynamic_batch(old_router_probs, indices)
+            if self.enable_routing_reweight:
+                old_router_probs, routing_system_delta = split_routing_reference(
+                    old_router_probs, self._get_num_moe_layers(), self.tf_config.moe_router_topk
+                )
+            if dcp_group is not None and mpu.is_pipeline_last_stage(ignore_virtual=True):
+                _attach_dcp_recorded_routes(losses_reduced, old_router_probs, output_key="old_router_probs")
+                if self.enable_routing_reweight:
+                    _attach_dcp_recorded_routes(losses_reduced, routing_system_delta, output_key="routing_system_delta")
 
         output = {}
         if mpu.is_pipeline_last_stage(ignore_virtual=True):
@@ -976,9 +1236,55 @@ class MegatronEngine(BaseEngine):
                 output = postprocess_batch_func(output_lst=losses_reduced, indices=indices, data=data)
             if record_r2_routes and dcp_group is None:
                 output["model_output"]["routed_experts"] = layers_topk_idx
-        if enable_routing_replay:
+            if native_baseline_active and dcp_group is None:
+                output["model_output"]["old_native_experts"] = layers_topk_idx
+            if router_reference_enabled and dcp_group is None:
+                output["model_output"]["old_router_probs"] = old_router_probs
+                if self.enable_routing_reweight:
+                    output["model_output"]["routing_system_delta"] = routing_system_delta
+            if self.routing_reweight.active and not self.enable_routing_reweight and forward_only:
+                # Empty references let both trainer transports treat dense models
+                # identically; no routing correction enters their loss.
+                ids = data["input_ids"]
+                empty = torch.empty((ids.values().numel(), 0, 1), device=ids.device)
+                output["model_output"]["old_router_probs"] = torch.nested.nested_tensor_from_jagged(
+                    empty, offsets=ids.offsets()
+                )
+                output["model_output"]["old_native_experts"] = torch.nested.nested_tensor_from_jagged(
+                    empty.long(), offsets=ids.offsets()
+                )
+                output["model_output"]["routing_system_delta"] = torch.zeros_like(ids, dtype=torch.float32)
+
+        # Route drift: gather stats after forward_backward and convert them
+        # to final ratio metrics. All ranks must call gather_and_clear_drift_stats
+        # (collective all-reduce across TP×PP), but only the last PP stage
+        # adds them to the output metrics dict.
+        if drift_enabled:
+            drift_result = gather_and_clear_drift_stats(self.tf_config)
+            if drift_result is not None and mpu.is_pipeline_last_stage(ignore_virtual=True):
+                for stats, prefix in (
+                    (drift_result["drift"], "routing_drift"),
+                    (drift_result["policy_drift"], "routing_drift/policy"),
+                ):
+                    if stats is not None:
+                        output["metrics"].update(format_drift_metrics(stats, prefix=prefix))
+                output["metrics"].update(drift_result["router_metrics"])
+            RouterReplay.set_drift_metric_enabled(False)
+
+        if enable_routing_replay or observe_drift:
             RouterReplay.clear_global_indices()
             RouterReplay.clear_global_router_replay_action()
+        if routing_signal_enabled:
+            self._finish_pipeline_regret_exchange()
+            RouterReplay.set_regret_collection_enabled(False)
+            RouterReplay.set_token_dropout_mode(False)
+            RouterReplay.set_rspo_mode(False)
+            RouterReplay.set_pinew_piold_mode(False)
+        if router_reference_enabled:
+            RouterReplay.set_old_probs_collection_enabled(False)
+        if self.enable_routing_reweight:
+            for _, router in iter_model_routers(self.module):
+                router.routing_reweight_config = None
         return output
 
     def _mbridge_export_tasks(self):
@@ -988,6 +1294,203 @@ class MegatronEngine(BaseEngine):
         if self._hf_export_tasks is None:
             self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
         return self._hf_export_tasks
+
+    def _warm_up_regret_transport(self):
+        """Force creation of the tp-pp p2p NCCL communicator at engine init.
+
+        NCCL p2p communicators are created lazily at first use, and that
+        creation is a *blocking rendezvous* between the pair (both ranks must
+        enter ``ncclCommInitRank`` before either returns).  Triggering it
+        inside the pipeline schedule deadlocks: the sender's first ``isend``
+        blocks before Megatron can send the activation, so the receiver never
+        reaches its matching op (this exact pattern deadlocked update_actor at
+        its first microbatch in run 0903_202244, and reproduces locally).
+        Engine init is a symmetric point with no pipeline traffic, so the
+        1-element exchange below always completes.
+        """
+        pp_size = mpu.get_pipeline_model_parallel_world_size()
+        if pp_size == 1:
+            return
+        if mpu.get_tensor_model_parallel_world_size() > 1:
+            raise RuntimeError(
+                "Routing-regret IS with PP > 1 currently requires tensor_model_parallel_size == 1 "
+                "(the tp-pp pair transport assumes one rank per PP stage)."
+            )
+        group = mpu.get_model_parallel_group()
+        pp_ranks = torch.distributed.get_process_group_ranks(mpu.get_pipeline_model_parallel_group())
+        dummy = torch.zeros(1, dtype=torch.float32, device=get_device_id())
+        if mpu.is_pipeline_last_stage(ignore_virtual=True):
+            for src_pp_rank in range(pp_size - 1):
+                torch.distributed.recv(dummy, src=pp_ranks[src_pp_rank], group=group)
+        else:
+            torch.distributed.send(dummy, dst=pp_ranks[pp_size - 1], group=group)
+        logger.info(f"Routing-regret PP transport warmed up on the tp-pp group: pp_ranks={list(pp_ranks)}")
+
+    def _start_pipeline_regret_exchange(self):
+        """Start one PP-safe cross-layer regret collection window.
+
+        Each stage sends its detached local layer sum to the final PP stage
+        for every microbatch.  The final stage then owns the true cross-layer
+        sum immediately before its loss callback, without changing Megatron's
+        activation P2P schedule.
+        """
+        self._pipeline_regret_send_works = []
+        self._pipeline_regret_send_tensors = []
+        self._pipeline_regret_last_stage_queue = []
+        self._pipeline_regret_exchange_active = True
+        if self.enable_routing_reweight:
+            self._routing_vp_counters = [0] * len(self.module)
+            self._routing_vp_partial = {}
+
+    def _accumulate_routing_vp_signal(self, local, vp_rank):
+        """Sum virtual chunks of the same microbatch before the existing PP send.
+
+        Each chunk iterates the same microbatches in order, even when chunk
+        forwards interleave. A send only at the last chunk precedes that
+        chunk's activation send, retaining the PP transport's ordering.
+        """
+        vp_rank = vp_rank or 0
+        mb_index = self._routing_vp_counters[vp_rank]
+        self._routing_vp_counters[vp_rank] += 1
+        previous, count = self._routing_vp_partial.pop(mb_index, (torch.zeros_like(local), 0))
+        if count != vp_rank or previous.shape != local.shape:
+            raise RuntimeError("Routing VPP microbatch/chunk order or token shape mismatch")
+        local = local + previous
+        if vp_rank == len(self.module) - 1:
+            return local
+        self._routing_vp_partial[mb_index] = (local, count + 1)
+        return None
+
+    def _finish_pipeline_regret_exchange(self):
+        if self.enable_routing_reweight and self._routing_vp_partial:
+            raise RuntimeError("Routing VPP reduction has unconsumed microbatches")
+        for work in self._pipeline_regret_send_works:
+            work.wait()
+        self._pipeline_regret_send_works = []
+        self._pipeline_regret_send_tensors = []
+        self._pipeline_regret_exchange_active = False
+        if self._pipeline_regret_last_stage_queue:
+            raise RuntimeError(
+                "Unconsumed pipeline routing-regret tensors: PP microbatch order does not match loss callbacks."
+            )
+
+    def _exchange_pipeline_token_regret(self, input_ids: torch.Tensor, local_regret=None, local_cp_size=None):
+        """Collect the local regret sum and deliver it to the final PP stage.
+
+        All PP ranks make one call per microbatch, inside ``forward_step``.
+        A stage that has no MoE layers contributes a zero vector, which keeps
+        uneven PP layouts safe.
+
+        Transport requirements, each learned from a burned production run:
+
+        * Run on Megatron's tp-pp group (``mpu.get_model_parallel_group()``;
+          with TP=1 its membership is exactly the PP pair), NOT on the PP
+          group and NOT on an ad-hoc ``new_group``:
+          - Untagged p2p on the PP group FIFO-cross-wires with Megatron's
+            activation sends → NaN ``pg_loss``.
+          - ``new_group(use_local_synchronization=True)`` hashes the group
+            name with the calling process's local pg count, which differs
+            across PP stages (position-embedding group covers only the first
+            stage) → the pair rendezvous on different store keys → 30-min
+            DistStoreError (run 0902_213608).
+          - A symmetric all_reduce here is NOT safe either: stage-0 issues it
+            before Megatron sends the activation, stage-1 only after it
+            received it — coupling the collective's completion to the
+            schedule deadlocks NCCL mid-update (run 0903_202244).
+        * The exchange must stay ASYMMETRIC p2p: the sender's ``isend`` is
+          issued inside its forward_step, which strictly precedes Megatron's
+          send_forward of that microbatch, which strictly precedes the last
+          stage's forward_step.  So by the time the last stage posts its
+          ``recv``, the matching ``isend`` is already enqueued — provably
+          cycle-free, on every schedule (1F1B, warmup, steady state).
+        * The mp group is created collectively by Megatron, so its name is
+          identical on every rank, and the lazy 2-rank p2p communicator
+          creation (sender-first store rendezvous) is safe: Megatron's own PP
+          p2p communicator is created exactly this way mid-run.
+        """
+        if local_regret is None:
+            local_regret = RouterReplay.pop_cross_layer_token_regret()
+            if local_regret is not None:
+                # Router signals still use the SP/CP-local padded layout. Restore
+                # input token order before PP transport, including on PP=1.
+                # Explicit local_regret (routing reweight) is already restored.
+                local_regret = (
+                    restore_router_token_values(local_regret[:, None], input_ids, self.tf_config, local_cp_size)
+                    .values()
+                    .squeeze(-1)
+                )
+        if local_regret is None:
+            if not input_ids.is_nested:
+                raise RuntimeError("Routing-regret PP transport requires packed input_ids.")
+            local_regret = torch.zeros(input_ids.values().numel(), dtype=torch.float32, device=input_ids.device)
+
+        pp_group = mpu.get_pipeline_model_parallel_group()
+        pp_size = mpu.get_pipeline_model_parallel_world_size()
+        if pp_size == 1:
+            self._pipeline_regret_last_stage_queue.append(local_regret)
+            return
+
+        tp_size = mpu.get_tensor_model_parallel_world_size()
+        if tp_size > 1:
+            # The mp group then spans 2*tp ranks and the simple pair exchange
+            # below would mismatch.  Fail fast instead of corrupting.
+            raise RuntimeError(
+                "Routing-regret IS with PP > 1 currently requires tensor_model_parallel_size == 1 "
+                "(the tp-pp pair transport assumes one rank per PP stage)."
+            )
+
+        regret_group = mpu.get_model_parallel_group()
+        if mpu.is_pipeline_last_stage(ignore_virtual=True):
+            total_regret = local_regret
+            for src_pp_rank in range(pp_size - 1):
+                src_global_rank = torch.distributed.get_process_group_ranks(pp_group)[src_pp_rank]
+                received = torch.empty_like(local_regret)
+                torch.distributed.recv(received, src=src_global_rank, group=regret_group)
+                total_regret = total_regret + received
+            self._pipeline_regret_last_stage_queue.append(total_regret)
+        else:
+            last_global_rank = torch.distributed.get_process_group_ranks(pp_group)[pp_size - 1]
+            # ``isend`` does not own the tensor storage. Keep the buffer alive
+            # until ``_finish_pipeline_regret_exchange`` waits on its work.
+            self._pipeline_regret_send_tensors.append(local_regret)
+            self._pipeline_regret_send_works.append(
+                torch.distributed.isend(local_regret, dst=last_global_rank, group=regret_group)
+            )
+
+    def _pop_pipeline_token_regret(self) -> torch.Tensor | None:
+        if not getattr(self, "_pipeline_regret_exchange_active", False):
+            return RouterReplay.pop_cross_layer_token_regret()
+        if not mpu.is_pipeline_last_stage(ignore_virtual=True) or not self._pipeline_regret_last_stage_queue:
+            return None
+        return self._pipeline_regret_last_stage_queue.pop(0)
+
+    def _get_num_moe_layers(self) -> int:
+        """Total MoE layer count of the model, cached after first use.
+
+        verl's HF→mcore config converters build ``moe_layer_freq`` as a
+        0/1-per-layer list, so the sum is the exact MoE layer count.  The int
+        form follows mcore's uniform-frequency convention.  The count is the
+        full-model total regardless of PP/VP chunking, matching the
+        cross-stage regret sum the ratio is computed against.
+        """
+        if self._num_moe_layers is None:
+            freq = self.tf_config.moe_layer_freq
+            if self.enable_routing_reweight:
+                num_moe_layers = sum(is_moe_layer(self.tf_config, i) for i in range(self.tf_config.num_layers))
+            elif isinstance(freq, (list, tuple)):
+                num_moe_layers = int(sum(freq))
+            elif isinstance(freq, int) and freq >= 1:
+                num_moe_layers = self.tf_config.num_layers // freq
+            else:
+                num_moe_layers = 0
+            if (self.enable_rspo or self.enable_token_dropout) and num_moe_layers == 0:
+                raise RuntimeError(
+                    "RSPO/token dropout is enabled but the model reports zero MoE layers "
+                    f"(moe_layer_freq={freq!r}, num_layers={self.tf_config.num_layers}); "
+                    "cannot normalize the per-layer mismatch count into a ratio."
+                )
+            self._num_moe_layers = num_moe_layers
+        return self._num_moe_layers
 
     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
         peft_config = None
@@ -1129,6 +1632,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
         multi_modal_inputs = extract_multi_modal_inputs(batch.get("multi_modal_inputs", []))
 
         routed_experts = batch.get("routed_experts", None)
+        old_router_probs = batch.get("old_router_probs", None)
+        old_native_experts = batch.get("old_native_experts", None)
 
         return {
             "input_ids": input_ids,
@@ -1136,6 +1641,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
             "loss_mask": loss_mask,
             "multi_modal_inputs": multi_modal_inputs,
             "routed_experts": routed_experts,
+            "old_router_probs": old_router_probs,
+            "old_native_experts": old_native_experts,
         }
 
     def prepare_model_outputs(self, output: dict, data: TensorDict):
@@ -1256,8 +1763,9 @@ class MegatronEngineWithLMHead(MegatronEngine):
         ):
             set_model_router_replay_action(unwrapped_model, RouterReplayAction.REPLAY_FORWARD)
 
-        if self.enable_routing_replay and RouterReplayHelper.is_replay_forward_action(
-            self.tf_config, vp_rank, model=unwrapped_model
+        if (self.enable_routing_replay or self.enable_routing_observation) and (
+            RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank, model=unwrapped_model)
+            or RouterReplayHelper.is_observe_action(self.tf_config, vp_rank, model=unwrapped_model)
         ):
             layers_topk_idx = model_inputs["routed_experts"]
             if layers_topk_idx is None:
@@ -1266,7 +1774,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     "R2 compute_log_prob must record and preserve routes before actor update."
                 )
             replay_mask = None
-            if self.engine_config.router_replay.mode == "R3":
+            if self.engine_config.router_replay.mode != "R2":
                 layers_topk_idx = align_r3_router_replay_data(layers_topk_idx, input_ids)
                 replay_mask = build_r3_replay_mask(input_ids, batch["response_mask"])
             set_router_replay_data(
@@ -1277,7 +1785,16 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 replay_mask=replay_mask,
                 local_cp_size=local_cp_size,
                 model=unwrapped_model,
+                layers_topk_probs=model_inputs.get("old_router_probs"),
+                native_layers_topk_idx=model_inputs.get("old_native_experts"),
             )
+
+        # This function is called once for every scheduled original forward
+        # microbatch.  Keep collection off between calls so checkpointed
+        # activation recomputation during backward cannot append a duplicate
+        # regret tensor.
+        if getattr(self, "_pipeline_regret_exchange_active", False):
+            RouterReplay.set_regret_collection_enabled(True)
 
         if pad_mode == DatasetPadMode.NO_PADDING:
             label = input_ids.clone()
@@ -1368,8 +1885,35 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 position_ids=batch.get("position_ids", None),
             )
 
+        if getattr(self, "_pipeline_regret_exchange_active", False):
+            if self.enable_routing_reweight:
+                routers = [router for _, router in iter_model_routers(unwrapped_model)]
+                if any(len(router._token_regret_calls) != 1 for router in routers):
+                    raise RuntimeError("Routing reweight must collect one signal per forwarded MoE layer")
+                if routers:
+                    local = torch.stack([router._token_regret_calls.pop() for router in routers]).sum(0)
+                    local = (
+                        restore_router_token_values(local[:, None], input_ids, self.tf_config, local_cp_size)
+                        .values()
+                        .squeeze(-1)
+                    )
+                else:
+                    local = torch.zeros(input_ids.values().numel(), device=input_ids.device, dtype=torch.float32)
+                local = self._accumulate_routing_vp_signal(local, vp_rank)
+                if local is not None:
+                    self._exchange_pipeline_token_regret(input_ids, local_regret=local)
+            else:
+                self._exchange_pipeline_token_regret(input_ids, local_cp_size=local_cp_size)
+            # The original forward for this microbatch has completed.  Disable
+            # collection before Megatron can invoke activation recomputation in
+            # backward; a recompute has no corresponding PPO loss and must not
+            # append stale regret tensors to the next microbatch's queue.
+            RouterReplay.set_regret_collection_enabled(False)
+
         # Router replay: record routing decisions for R2 mode
-        if tu.get_non_tensor_data(batch, key="record_r2_routes", default=False):
+        if tu.get_non_tensor_data(batch, key="record_r2_routes", default=False) or getattr(
+            self, "_native_baseline_active", False
+        ):
             merge_router_topk_indices(
                 attention_mask,
                 input_ids,
@@ -1378,6 +1922,16 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 vp_rank,
                 local_cp_size=local_cp_size,
                 model=unwrapped_model,
+            )
+        if getattr(self, "_collect_rspo_reference_active", False):
+            merge_router_topk_probs(
+                input_ids,
+                self.mini_layer_topk_prob_list,
+                self.tf_config,
+                vp_rank,
+                local_cp_size=local_cp_size,
+                model=unwrapped_model,
+                extra_features=int(self.enable_routing_reweight),
             )
 
         # Router replay: switch to backward replay mode for next backward pass
@@ -1395,6 +1949,134 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # We move calculation of entropy to compute_log_probs, forward_only == True
         device = data["input_ids"].device
         model_output = self.prepare_model_outputs(output, data)
+        routing_signal_enabled = (
+            self.enable_rspo
+            or self.enable_regret_is
+            or self.enable_token_dropout
+            or self.enable_pinew_piold_drift
+            or self.enable_routing_reweight
+        )
+        token_dropout_drop_ratio: float | None = None
+        policy_drift_stats: dict[str, float] | None = None
+        routing_reweight_metrics = {}
+        if routing_signal_enabled and loss_function is not None and mpu.is_pipeline_last_stage(ignore_virtual=True):
+            token_regret = self._pop_pipeline_token_regret()
+            if token_regret is None:
+                raise RuntimeError(
+                    "RSPO / routing-regret IS / token dropout was enabled but no per-token signal was collected. "
+                    "Ensure rollout routing capture is enabled and the batch carries routed_experts."
+                )
+            input_ids = data["input_ids"]
+            if not input_ids.is_nested or token_regret.numel() != input_ids.values().numel():
+                raise RuntimeError(
+                    "Routing-regret packed-token layout does not match input_ids: "
+                    f"regret={token_regret.numel()}, "
+                    f"input_ids={input_ids.values().numel() if input_ids.is_nested else 'not nested'}"
+                )
+            full_regret = torch.nested.nested_tensor_from_jagged(token_regret, offsets=input_ids.offsets())
+            response_regret = response_from_nested(full_regret, data["loss_mask"])
+            if self.enable_routing_reweight:
+                cached = data.get("routing_system_delta")
+                if cached is None or not cached.is_nested or not torch.equal(cached.offsets(), input_ids.offsets()):
+                    raise RuntimeError("Missing or misaligned frozen routing_system_delta from old-logprob pass")
+                system = response_from_nested(cached, data["loss_mask"])
+                policy_values = response_regret.values().float() / self._get_num_moe_layers()
+                total, raw, weight = compute_routing_reweight(system.values(), policy_values, self.routing_reweight)
+                offsets = response_regret.offsets()
+                for key, value in (
+                    ("router_shift_weights", weight),
+                    ("router_shift_raw_ratio", raw),
+                    ("routing_shift_severity", total),
+                ):
+                    model_output[key] = torch.nested.nested_tensor_from_jagged(value, offsets=offsets)
+                mask = data["response_mask"].values().bool()
+                if mask.shape != total.shape:
+                    raise RuntimeError("Routing weights must match response-token mask shape")
+                for name, delta, gamma in (
+                    ("system", system.values(), torch.exp(-self.routing_reweight.system_alpha * system.values())),
+                    ("policy", policy_values, torch.exp(-self.routing_reweight.policy_beta * policy_values)),
+                    ("combined", total, raw),
+                ):
+                    if not bool(mask.any()):
+                        continue
+                    delta = delta[mask].detach()
+                    gamma = torch.nan_to_num(gamma[mask], nan=1.0, posinf=1.0, neginf=0.0).detach()
+                    prefix = f"stability/router_drift_{name}"
+                    routing_reweight_metrics[f"{prefix}/delta_mean"] = Metric(
+                        value=float(delta.mean()), aggregation=AggregationType.MEAN
+                    )
+                    routing_reweight_metrics[f"{prefix}/delta_max"] = [float(delta.max())]
+                    routing_reweight_metrics[f"{prefix}/gamma_mean"] = Metric(
+                        value=float(gamma.mean()), aggregation=AggregationType.MEAN
+                    )
+                    routing_reweight_metrics[f"{prefix}/gamma_min"] = [float(gamma.min())]
+            if self.enable_pinew_piold_drift:
+                # Logging-only router drift between π_new (this update forward)
+                # and π_old (the frozen compute_log_prob pass) on the old
+                # activated experts: Δ = mean over MoE layers of the Eq. (5)
+                # deviation, γ = exp(-Δ).  Never feeds a weight back into the
+                # loss.
+                num_moe_layers = self._get_num_moe_layers()
+                flat_regret = response_regret.values() if response_regret.is_nested else response_regret
+                delta = (flat_regret.float() / num_moe_layers).detach()
+                mask = data["response_mask"].values().bool()
+                if mask.shape != delta.shape:
+                    raise RuntimeError("Policy router drift must match response-token mask shape")
+                delta = delta[mask]
+                if delta.numel():
+                    gamma = torch.exp(-delta)
+                    policy_drift_stats = {
+                        "delta_mean": float(delta.mean()),
+                        "delta_max": float(delta.max()),
+                        "gamma_mean": float(gamma.mean()),
+                        "gamma_min": float(gamma.min()),
+                    }
+            if self.enable_rspo or self.enable_token_dropout or self.enable_regret_is:
+                if self.enable_rspo:
+                    num_moe_layers = self._get_num_moe_layers()
+                    router_shift_delta, raw_ratio, weight = compute_rspo_weights(
+                        response_regret,
+                        num_moe_layers,
+                        self.engine_config.router_replay.rspo_gamma_min,
+                    )
+                    model_output["router_shift_weights"] = weight
+                    model_output["router_shift_raw_ratio"] = raw_ratio
+                    model_output["routing_shift_severity"] = router_shift_delta
+                elif self.enable_token_dropout:
+                    # The collected signal is a per-token layer-mismatch count.
+                    # A token is dropped only when the mismatching fraction of all
+                    # MoE layers exceeds the configured ratio — on deep all-MoE
+                    # models the strict "any layer mismatch drops the token"
+                    # criterion (ratio 0) drops nearly every token.  Sentinel rows
+                    # carry signal 0 and are always kept, and the count is finite
+                    # by construction, so no nan/clamp guards are needed.
+                    num_moe_layers = self._get_num_moe_layers()
+                    max_mismatch_layers = (
+                        self.engine_config.router_replay.token_dropout_max_layer_mismatch_ratio * num_moe_layers
+                    )
+                    weight = (response_regret <= max_mismatch_layers).float()
+                else:
+                    min_weight = self.engine_config.router_replay.regret_is_min_weight
+                    weight = torch.exp(-self.engine_config.router_replay.regret_is_lambda * response_regret)
+                    # The router patch replaces invalid logit gaps with zero.  Keep a
+                    # final guard here as PP transport and nested-tensor conversion are
+                    # separate from that collection path; REIS must never turn one bad
+                    # diagnostic value into an all-NaN actor update.
+                    weight = torch.nan_to_num(weight, nan=1.0, posinf=1.0, neginf=0.0)
+                    weight = weight.clamp_min(min_weight)
+                if not self.enable_rspo:
+                    model_output["routing_regret_weights"] = weight.detach()
+                    # Raw severity (REIS: cross-layer summed |logit gap|; token dropout:
+                    # mismatch layer count) for shift-vs-IR diagnostics in the loss.
+                    model_output["routing_shift_severity"] = response_regret.detach()
+            if self.enable_token_dropout:
+                # Fraction of response tokens dropped by the layer-mismatch
+                # ratio threshold, plus the mean per-token mismatching-layer
+                # fraction for threshold tuning.  ``response_regret`` is
+                # response-only; sentinel tokens stay at signal 0 and
+                # correctly count as kept.
+                token_dropout_drop_ratio = float((response_regret > max_mismatch_layers).float().mean().detach())
+                token_dropout_mean_layer_mismatch_ratio = float((response_regret / num_moe_layers).mean().detach())
 
         if loss_function is not None:
             # TODO(baiyan): How to support hybrid context parallel with dp_group,
@@ -1402,7 +2084,27 @@ class MegatronEngineWithLMHead(MegatronEngine):
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
             # scale loss by num_micro_batch because megatron will scale loss
             # by n_micro_batch inside pp schedule
+            metrics.update(routing_reweight_metrics)
             scaled_loss = loss * data["num_micro_batch"]
+            if token_dropout_drop_ratio is not None:
+                metrics["actor/token_dropout/drop_ratio"] = Metric(
+                    value=token_dropout_drop_ratio, aggregation=AggregationType.MEAN
+                )
+                metrics["actor/token_dropout/mean_layer_mismatch_ratio"] = Metric(
+                    value=token_dropout_mean_layer_mismatch_ratio, aggregation=AggregationType.MEAN
+                )
+            if policy_drift_stats is not None:
+                # delta_max / gamma_min are plain single-element lists so the
+                # trainer's reduce_metrics keeps max/min semantics across
+                # micro/minibatches instead of averaging them.
+                metrics["stability/router_drift_policy/delta_mean"] = Metric(
+                    value=policy_drift_stats["delta_mean"], aggregation=AggregationType.MEAN
+                )
+                metrics["stability/router_drift_policy/delta_max"] = [policy_drift_stats["delta_max"]]
+                metrics["stability/router_drift_policy/gamma_mean"] = Metric(
+                    value=policy_drift_stats["gamma_mean"], aggregation=AggregationType.MEAN
+                )
+                metrics["stability/router_drift_policy/gamma_min"] = [policy_drift_stats["gamma_min"]]
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
             loss = torch.tensor(1.0, device=device)

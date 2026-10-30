@@ -364,6 +364,7 @@ class TestComputeDataMetrics(unittest.TestCase):
         self.assertEqual(metrics["rollout/prompt_all_incorrect_count"], 1)
         self.assertEqual(metrics["rollout/prompt_all_correct_ratio"], 0.2)
         self.assertEqual(metrics["rollout/prompt_all_incorrect_ratio"], 0.2)
+        self.assertEqual(metrics["rollout/prompt_mixed_ratio"], 0.6)
 
     def test_prompt_outcomes_use_raw_scores_without_accuracy(self):
         self.batch.non_tensor_batch = {"uid": np.array(["a", "b"])}
@@ -372,11 +373,13 @@ class TestComputeDataMetrics(unittest.TestCase):
         self.assertEqual(metrics["rollout/prompt_count"], 2)
         self.assertEqual(metrics["rollout/prompt_all_correct_count"], 1)
         self.assertEqual(metrics["rollout/prompt_all_incorrect_count"], 1)
+        self.assertEqual(metrics["rollout/prompt_mixed_ratio"], 0.0)
 
     def test_prompt_outcomes_without_uid(self):
         self.batch.non_tensor_batch = {}
         metrics = compute_data_metrics(self.batch, use_critic=False)
         self.assertNotIn("rollout/prompt_count", metrics)
+        self.assertNotIn("rollout/prompt_mixed_ratio", metrics)
 
 
 class TestComputeTimingMetrics(unittest.TestCase):

@@ -16,6 +16,7 @@ import logging
 import math
 import os
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
@@ -43,6 +44,34 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+@dataclass
+class RoutingReweightConfig(BaseConfig):
+    """Detached response-token routing correction; independent of replay routing."""
+
+    enabled: bool = False
+    mode: str = "none"
+    system_alpha: float = 1.0
+    policy_beta: float = 1.0
+    policy_anchor: str = "megatron_old"
+    gamma_min: Optional[float] = None
+
+    @property
+    def active(self):
+        return self.enabled and self.mode != "none"
+
+    def __post_init__(self):
+        if self.mode not in {"none", "system", "policy", "combined"}:
+            raise ValueError(f"Invalid routing_reweight.mode: {self.mode}")
+        if self.policy_anchor not in {"megatron_old", "rollout"}:
+            raise ValueError(f"Invalid routing_reweight.policy_anchor: {self.policy_anchor}")
+        for name in ("system_alpha", "policy_beta"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"routing_reweight.{name} must be finite and nonnegative")
+        if self.gamma_min is not None and not 0 < self.gamma_min <= 1:
+            raise ValueError("routing_reweight.gamma_min must be in (0, 1] or None")
+
+
 # TODO: rename to RouterReplayConfig after removing the legacy implementation
 @dataclass
 class EngineRouterReplayConfig(BaseConfig):
@@ -60,17 +89,101 @@ class EngineRouterReplayConfig(BaseConfig):
             Required when mode is 'record', 'R2', or 'R3'.
         replay_file (Optional[str]): File path to load recorded routing decisions for replay.
             Required when mode is 'replay'.
+        drift_metric (bool): When True, compute vLLM↔Megatron route drift
+            stats. With ``mode='disabled'`` this is observe-only: Megatron
+            keeps native routes while comparing them with rollout routes.
+            Logs ``routing_drift/*`` (aggregate), ``routing_drift/numeric/*``
+            (rollout↔Actor at identical weights, from the old-logprob pass)
+            and ``routing_drift/policy/*`` (π_old↔π_new native routing, R3/
+            observe mode with old-logprob recompute only).
+        rspo_enabled (bool): Enable Router-Shift Policy Optimization. RSPO
+            caches old-policy probabilities on Megatron-old native experts,
+            computes the detached per-token router-shift ratio from Eq. (5-9),
+            and injects it into the policy importance ratio before clipping.
+        rspo_gamma_min (float): Lower-bound floor for the detached router-shift
+            ratio. The paper uses 0.8 for all experiments.
+        regret_is_enabled (bool): Apply token-level PPO reweighting from the
+            absolute, cross-layer unnormalized routing regret. With PP > 1,
+            every stage sends its local sum to the final stage before loss.
+        regret_is_lambda (float): Lambda in ``exp(-lambda * abs(regret))``.
+        regret_is_min_weight (float): Lower bound applied to the token weight.
+        token_dropout_enabled (bool): Drop (weight 0) response tokens whose
+            top-k expert set mismatches the rollout routing on a sufficient
+            fraction of MoE layers. Hard-threshold counterpart of
+            ``regret_is_enabled``; the two are mutually exclusive because they
+            share the same per-token signal collection and PP transport
+            pipeline.
+        token_dropout_max_layer_mismatch_ratio (float): A response token is
+            dropped only when the fraction of MoE layers whose top-k expert
+            set mismatches the rollout routing exceeds this ratio (of all MoE
+            layers). 0.0 restores the strict "any mismatching layer drops the
+            token" behavior; on deep all-MoE models (e.g. 48 layers) that
+            criterion drops nearly every token, so values around 0.3-0.5 are
+            the practical range.
+        pinew_piold_drift_enabled (bool): Log the router drift between the
+            updating policy (π_new) and the frozen old policy (π_old) without
+            touching the loss. For every response token, computes the mean
+            absolute log-probability difference between the current and the
+            old router on the old activated top-k experts (Eq. 5), averaged
+            over MoE layers (Δ, Eq. 6), and γ = exp(-Δ) (Eq. 7). Requires the
+            same batch payloads as RSPO: old routing indices (``router_replay.mode='R2'``
+            or ``rollout.enable_rollout_routing_replay=true``) and recomputed
+            old log probabilities (no rollout-correction bypass mode). Shares
+            RSPO's per-token signal path, so it may run alongside
+            ``rspo_enabled`` (identical signal) but is mutually exclusive with
+            ``regret_is_enabled`` and ``token_dropout_enabled``, which collect
+            a different signal through the same queue.
     """
 
+    routing_reweight: RoutingReweightConfig = field(default_factory=RoutingReweightConfig)
     mode: str = "disabled"
     record_file: Optional[str] = None
     replay_file: Optional[str] = None
+    drift_metric: bool = False
+    rspo_enabled: bool = False
+    rspo_gamma_min: float = 0.8
+    regret_is_enabled: bool = False
+    regret_is_lambda: float = 0.01
+    regret_is_min_weight: float = 0.05
+    token_dropout_enabled: bool = False
+    token_dropout_max_layer_mismatch_ratio: float = 0.0
+    pinew_piold_drift_enabled: bool = False
 
     def __post_init__(self):
         """Validate router replay configuration."""
+        if isinstance(self.routing_reweight, dict):
+            object.__setattr__(self, "routing_reweight", RoutingReweightConfig(**self.routing_reweight))
+        if self.routing_reweight.active:
+            if self.mode == "R2":
+                raise ValueError("routing_reweight requires rollout routes: use disabled/observe or R3, not R2")
+            if any(
+                (self.rspo_enabled, self.regret_is_enabled, self.token_dropout_enabled, self.pinew_piold_drift_enabled)
+            ):
+                raise ValueError("routing_reweight and legacy routing corrections are mutually exclusive")
         valid_modes = ["disabled", "R2", "R3"]
         if self.mode not in valid_modes:
             raise ValueError(f"Invalid router_replay mode: {self.mode}. Must be one of {valid_modes}")
+        enabled_token_signals = sum((self.rspo_enabled, self.regret_is_enabled, self.token_dropout_enabled))
+        if enabled_token_signals > 1:
+            raise ValueError(
+                "router_replay.rspo_enabled, regret_is_enabled, and token_dropout_enabled are mutually exclusive: "
+                "they share one per-token signal and pipeline-parallel transport path."
+            )
+        if not 0.0 < self.rspo_gamma_min <= 1.0:
+            raise ValueError(f"router_replay.rspo_gamma_min must be within (0.0, 1.0], got {self.rspo_gamma_min}.")
+        if not 0.0 <= self.token_dropout_max_layer_mismatch_ratio <= 1.0:
+            raise ValueError(
+                "router_replay.token_dropout_max_layer_mismatch_ratio must be within [0.0, 1.0], got "
+                f"{self.token_dropout_max_layer_mismatch_ratio}."
+            )
+        # The π_new-vs-π_old drift signal is RSPO's signal (Eq. 5), so it may
+        # run alongside rspo_enabled; regret_is and token_dropout push a
+        # different signal onto the same per-token queue and cannot share it.
+        if self.pinew_piold_drift_enabled and (self.regret_is_enabled or self.token_dropout_enabled):
+            raise ValueError(
+                "router_replay.pinew_piold_drift_enabled is mutually exclusive with regret_is_enabled and "
+                "token_dropout_enabled: they share one per-token signal and pipeline-parallel transport path."
+            )
 
 
 @dataclass
@@ -176,6 +289,14 @@ class McoreEngineConfig(EngineConfig):
         pad_to_length (bool): Whether to round every packed micro-batch up to a bucket-aligned length.
         pad_to_length_bucket (int): Padding granularity on the global packed sequence.
         dtype (str): Mixed precision training param dtype, default "bfloat16"
+        parameter_metrics_interval (int): Optimizer updates between full per-module
+            parameter/gradient/update measurements. Zero disables collection.
+        parameter_metrics_include (list[str]): Module globs for parameter metrics; empty disables this family.
+        gradient_metrics_include (list[str]): Independent module globs for pre-clip gradient metrics.
+        update_metrics_include (list[str]): Independent module globs for actual update snapshots/metrics.
+        parameter_metrics_chunk_size (int): Maximum elements in metric reduction/CPU delta chunks.
+        hidden_state_metrics_interval (int): Optimizer updates between module-output measurements; zero disables.
+        hidden_state_metrics_include (list[str]): Independent module globs for primary output statistics.
     """
 
     # sequence_parallel is not listed as a frozen field for auto-correction purpose
@@ -206,12 +327,44 @@ class McoreEngineConfig(EngineConfig):
     override_mcore_model_config: dict[str, Any] = field(default_factory=dict)
     use_mbridge: bool = True
     use_megatron_fsdp: bool = False
+    parameter_metrics_interval: int = 0
+    parameter_metrics_include: list[str] = field(default_factory=lambda: ["*.mlp", "*.mlp.*"])
+    gradient_metrics_include: list[str] = field(default_factory=lambda: ["*.mlp", "*.mlp.*"])
+    update_metrics_include: list[str] = field(default_factory=lambda: ["*.mlp", "*.mlp.*"])
+    parameter_metrics_chunk_size: int = 1048576
+    hidden_state_metrics_interval: int = 0
+    hidden_state_metrics_include: list[str] = field(default_factory=lambda: ["*.mlp"])
     strategy: str = "megatron"
     qat: QATEngineConfig = field(default_factory=QATEngineConfig)
 
     def __post_init__(self) -> None:
+        """Validate Megatron topology and diagnostic collection settings."""
         super().__post_init__()
-        """config validation logics go here"""
+        for name in ("parameter_metrics_interval", "hidden_state_metrics_interval"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if (
+            not isinstance(self.parameter_metrics_chunk_size, int)
+            or isinstance(self.parameter_metrics_chunk_size, bool)
+            or self.parameter_metrics_chunk_size <= 0
+        ):
+            raise ValueError("parameter_metrics_chunk_size must be a positive integer")
+        if self.parameter_metrics_interval and self.use_megatron_fsdp:
+            raise ValueError("parameter metrics currently require standard Megatron DDP, not Megatron-FSDP")
+        for name in (
+            "parameter_metrics_include",
+            "gradient_metrics_include",
+            "update_metrics_include",
+            "hidden_state_metrics_include",
+        ):
+            patterns = getattr(self, name)
+            if (
+                not isinstance(patterns, Sequence)
+                or isinstance(patterns, str)
+                or not all(isinstance(pattern, str) and pattern.strip() for pattern in patterns)
+            ):
+                raise ValueError(f"{name} must be a list of nonempty module-name glob patterns")
         assert self.strategy == "megatron"
         assert self.dtype in ["bfloat16", "float16"], f"dtype {self.dtype} not supported"
         if self.dynamic_context_parallel and (

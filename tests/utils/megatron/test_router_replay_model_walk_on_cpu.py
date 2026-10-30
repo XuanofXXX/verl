@@ -135,3 +135,174 @@ def test_mtp_routers_are_not_addressed(orphans_then_model):
 
     assert [ln for ln, _ in router_replay_utils.iter_model_routers(model)] == list(range(1, NUM_LAYERS + 1))
     assert model.mtp[0].router_replay.router_replay_action is None
+
+
+def test_reference_data_and_mask_follow_model_routers(orphans_then_model, tf_config):
+    orphans, model = orphans_then_model
+    routes = torch.zeros(1, NUM_TOKENS, NUM_LAYERS, TOPK, dtype=torch.int64)
+    probs = torch.rand(routes.shape, dtype=torch.bfloat16)
+    baseline = torch.ones_like(routes)
+    mask = torch.tensor([[True, True, False]])
+    router_replay_utils.set_router_replay_data(
+        routes,
+        torch.ones_like(mask),
+        tf_config,
+        model=model,
+        replay_mask=mask,
+        layers_topk_probs=probs,
+        native_layers_topk_idx=baseline,
+    )
+    for layer, router in enumerate(_routers(model)):
+        torch.testing.assert_close(router.target_topk_probs, probs[0, :, layer])
+        torch.testing.assert_close(router.native_baseline_idx, baseline[0, :, layer])
+        torch.testing.assert_close(router.target_replay_mask, mask[0])
+    assert all(router.target_topk_probs is None and router.native_baseline_idx is None for router in orphans)
+    router_replay_utils.set_model_router_replay_action(model, RouterReplayAction.OBSERVE)
+    assert router_replay_utils.RouterReplayHelper.is_observe_action(tf_config, model=model)
+
+
+@pytest.mark.parametrize("action", [RouterReplayAction.REPLAY_FORWARD, RouterReplayAction.OBSERVE])
+def test_mask_and_sentinel_exclude_metrics_without_changing_native_rows(action):
+    router = RouterReplay()
+    router.drift_metric_enabled = True
+    router.regret_collection_enabled = True
+    router.token_dropout_mode = True
+    router.native_baseline_capture_enabled = True
+    router.set_router_replay_action(action)
+    router.set_target_indices(torch.tensor([[0], [0], [-1]]), replay_mask=torch.tensor([True, False, True]))
+    logits = torch.tensor([[1.0, 4.0, 2.0], [1.0, 4.0, 2.0], [1.0, 4.0, 2.0]], requires_grad=True)
+
+    def native(scores, k, **kwargs):
+        return torch.topk(scores, k, dim=1)
+
+    probs, indices = router.get_replay_topk(logits, 1, default_compute_topk=native, logits_for_observe=logits)
+    expected = (
+        torch.tensor([[0], [1], [1]])
+        if action == RouterReplayAction.REPLAY_FORWARD
+        else torch.ones(3, 1, dtype=torch.long)
+    )
+    torch.testing.assert_close(indices, expected)
+    torch.testing.assert_close(router.recorded_topk_idx, torch.ones(3, 1, dtype=torch.long))
+    assert router.get_drift_stats()["total"] == 1
+    torch.testing.assert_close(router._token_regret_calls.pop(), torch.tensor([1.0, 0.0, 0.0]))
+    probs.sum().backward()
+    torch.testing.assert_close(logits.grad, torch.zeros_like(logits).scatter(1, expected, 1.0))
+
+    if action == RouterReplayAction.REPLAY_FORWARD:
+        # Later microbatches must not overwrite the queued backward mask.
+        router.set_target_indices(torch.tensor([[2], [2], [2]]), replay_mask=torch.ones(3, dtype=torch.bool))
+        router.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+        _, backward_indices = router.get_replay_topk(logits, 1, default_compute_topk=native)
+        torch.testing.assert_close(backward_indices, expected)
+        assert not router._token_regret_calls
+        assert router.get_drift_stats()["total"] == 0  # The first read reset the counter.
+
+
+def test_vpp_probability_merge_preserves_fractional_values(monkeypatch):
+    monkeypatch.setattr(router_replay_utils, "get_schedule_table", lambda *args: [(0, 0), (0, 1)])
+    chunks = [
+        torch.nested.as_nested_tensor([torch.full((3, 1, 2), value, dtype=torch.bfloat16)], layout=torch.jagged)
+        for value in (0.25, 0.75)
+    ]
+    merged = router_replay_utils.reorder_and_merge_vpp_layers(chunks, 1, 2, 1, dtype=None)
+    assert merged.dtype == torch.bfloat16
+    torch.testing.assert_close(merged.unbind()[0], torch.cat([chunk.unbind()[0] for chunk in chunks], dim=1))
+
+
+def test_router_shift_uses_replay_mask_and_emits_one_signal():
+    from verl.utils.megatron.router_replay_patch import _patched_topk_routing_with_score_function
+
+    router = RouterReplay()
+    router.pinew_piold_mode = True
+    router.regret_collection_enabled = True
+    router.old_probs_collection_enabled = True
+    router.native_baseline_capture_enabled = True
+    router.set_router_replay_action(RouterReplayAction.OBSERVE)
+    router.set_target_indices(torch.tensor([[0], [0]]), replay_mask=torch.tensor([True, False]))
+    router.set_target_probs(torch.full((2, 1), 0.5))
+    logits = torch.tensor([[0.0, 1.0], [0.0, 1.0]])
+    _, routing_map = _patched_topk_routing_with_score_function(
+        logits,
+        topk=1,
+        use_pre_softmax=True,
+        num_groups=None,
+        group_topk=None,
+        score_function="softmax",
+        expert_bias=None,
+        fused=False,
+        router_replay=router,
+        scaling_factor=1.0,
+    )
+    assert routing_map.tolist() == [[False, True], [False, True]]
+    assert len(router._token_regret_calls) == 1
+    assert router._token_regret_calls[0][0] > 0
+    assert router._token_regret_calls[0][1] == 0
+    torch.testing.assert_close(router.recorded_topk_probs[0, 0], logits.softmax(-1)[0, 1])
+    assert router.recorded_topk_probs[1, 0] == 1
+
+
+@pytest.mark.parametrize("recompute_tokens", [2, 3])
+def test_observation_skips_stale_microbatch_during_recompute(monkeypatch, recompute_tokens):
+    from verl.utils.megatron.router_replay_patch import suspend_routing_observation
+
+    observer = RouterReplay()
+    replay = RouterReplay()
+    monkeypatch.setattr(RouterReplay, "router_instances", [observer, replay])
+    observer.set_router_replay_action(RouterReplayAction.OBSERVE)
+    observer.drift_metric_enabled = True
+    replay.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    native = lambda scores, topk, **kwargs: torch.topk(scores, topk, dim=1)
+    # A's original forward is observed exactly once.
+    logits_a = torch.tensor([[0.0, 1.0], [1.0, 0.0]])
+    observer.set_target_indices(torch.tensor([[1], [0]]))
+    observer.get_replay_topk(logits_a, 1, default_compute_topk=native)
+    count = observer._drift.total
+    assert count > 0
+    # B overwrites the targets before A is recomputed. Cover both different
+    # lengths and equal lengths, where shape checks cannot catch stale targets.
+    observer.set_target_indices(torch.zeros((recompute_tokens, 1), dtype=torch.long))
+    logits = torch.tensor([[0.0, 1.0]]).repeat(2, 1)
+    with suspend_routing_observation():
+        assert observer.router_replay_action is None
+        assert replay.router_replay_action == RouterReplayAction.REPLAY_BACKWARD
+        probs, indices = observer.get_replay_topk(logits, 1, default_compute_topk=native)
+        torch.testing.assert_close(indices, native(logits, 1)[1])
+        probs.sum().item()
+    assert observer._drift.total == count
+    assert not observer._drift_shape_warning_emitted
+    assert observer.router_replay_action == RouterReplayAction.OBSERVE
+    with pytest.raises(RuntimeError, match="recompute failed"):
+        with suspend_routing_observation():
+            raise RuntimeError("recompute failed")
+    assert observer.router_replay_action == RouterReplayAction.OBSERVE
+
+
+def test_checkpoint_backward_suspends_observation():
+    import ast
+    from pathlib import Path
+
+    # Verify the installed Megatron checkpoint patch invokes the guard around
+    # recomputation, without importing GPU-only model dependencies.
+    path = Path(__file__).resolve().parents[3] / "verl/models/mcore/patch.py"
+    tree = ast.parse(path.read_text())
+    install = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "apply_patch_megatron_recomputation_backward"
+    )
+    backward = next(n for n in install.body if isinstance(n, ast.FunctionDef) and n.name == "patch_backward")
+    guarded = next(
+        n
+        for n in ast.walk(backward)
+        if isinstance(n, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Name)
+            and item.context_expr.func.id == "suspend_routing_observation"
+            for item in n.items
+        )
+    )
+    assert any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "run_function"
+        for n in ast.walk(guarded)
+    )

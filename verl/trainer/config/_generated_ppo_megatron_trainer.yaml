@@ -79,6 +79,20 @@ actor_rollout_ref:
       pad_to_length: false
       pad_to_length_bucket: 512
       use_megatron_fsdp: false
+      parameter_metrics_interval: 0
+      parameter_metrics_include:
+      - '*.mlp'
+      - '*.mlp.*'
+      gradient_metrics_include:
+      - '*.mlp'
+      - '*.mlp.*'
+      update_metrics_include:
+      - '*.mlp'
+      - '*.mlp.*'
+      parameter_metrics_chunk_size: 1048576
+      hidden_state_metrics_interval: 0
+      hidden_state_metrics_include:
+      - '*.mlp'
       forward_only: false
       dtype: bfloat16
       router_replay:
@@ -86,6 +100,23 @@ actor_rollout_ref:
         mode: disabled
         record_file: null
         replay_file: null
+        drift_metric: false
+        routing_reweight:
+          _target_: verl.workers.config.engine.RoutingReweightConfig
+          enabled: false
+          mode: none
+          system_alpha: 1.0
+          policy_beta: 1.0
+          policy_anchor: megatron_old
+          gamma_min: null
+        rspo_enabled: false
+        rspo_gamma_min: 0.8
+        regret_is_enabled: false
+        regret_is_lambda: 0.01
+        regret_is_min_weight: 0.05
+        token_dropout_enabled: false
+        token_dropout_max_layer_mismatch_ratio: 0.0
+        pinew_piold_drift_enabled: false
       qat:
         _target_: verl.workers.config.QATEngineConfig
         enable: false
@@ -130,6 +161,9 @@ actor_rollout_ref:
     use_torch_compile: true
     kl_loss_coef: 0.001
     kl_loss_type: low_var_kl
+    n_clusters: 4
+    alpha: 1.0
+    vocab_size: 150000
     ppo_epochs: 1
     shuffle: false
     data_loader_seed: 42
@@ -186,6 +220,7 @@ actor_rollout_ref:
           steps: null
           stages: ${oc.select:global_profiler.global_tool_config.precision_debugger.stages,null}
           strict: ${oc.select:global_profiler.global_tool_config.precision_debugger.strict,False}
+    moe_load_balance_metrics_interval: 0
     qat:
       enable: false
       mode: w4a16
@@ -280,6 +315,20 @@ actor_rollout_ref:
       pad_to_length: ${oc.select:actor_rollout_ref.actor.megatron.pad_to_length,False}
       pad_to_length_bucket: ${oc.select:actor_rollout_ref.actor.megatron.pad_to_length_bucket,512}
       use_megatron_fsdp: false
+      parameter_metrics_interval: 0
+      parameter_metrics_include:
+      - '*.mlp'
+      - '*.mlp.*'
+      gradient_metrics_include:
+      - '*.mlp'
+      - '*.mlp.*'
+      update_metrics_include:
+      - '*.mlp'
+      - '*.mlp.*'
+      parameter_metrics_chunk_size: 1048576
+      hidden_state_metrics_interval: 0
+      hidden_state_metrics_include:
+      - '*.mlp'
       forward_only: true
       dtype: bfloat16
       router_replay:
@@ -287,6 +336,23 @@ actor_rollout_ref:
         mode: disabled
         record_file: null
         replay_file: null
+        drift_metric: false
+        routing_reweight:
+          _target_: verl.workers.config.engine.RoutingReweightConfig
+          enabled: false
+          mode: none
+          system_alpha: 1.0
+          policy_beta: 1.0
+          policy_anchor: megatron_old
+          gamma_min: null
+        rspo_enabled: false
+        rspo_gamma_min: 0.8
+        regret_is_enabled: false
+        regret_is_lambda: 0.01
+        regret_is_min_weight: 0.05
+        token_dropout_enabled: false
+        token_dropout_max_layer_mismatch_ratio: 0.0
+        pinew_piold_drift_enabled: false
       qat:
         _target_: verl.workers.config.QATEngineConfig
         enable: false
@@ -507,6 +573,7 @@ actor_rollout_ref:
   hybrid_engine: true
   nccl_timeout: 600
 data:
+  enable_thinking: true
   tokenizer: null
   use_shm: false
   train_files: ~/data/rlhf/gsm8k/train.parquet
@@ -620,6 +687,20 @@ critic:
     pad_to_length: false
     pad_to_length_bucket: 512
     use_megatron_fsdp: false
+    parameter_metrics_interval: 0
+    parameter_metrics_include:
+    - '*.mlp'
+    - '*.mlp.*'
+    gradient_metrics_include:
+    - '*.mlp'
+    - '*.mlp.*'
+    update_metrics_include:
+    - '*.mlp'
+    - '*.mlp.*'
+    parameter_metrics_chunk_size: 1048576
+    hidden_state_metrics_interval: 0
+    hidden_state_metrics_include:
+    - '*.mlp'
     forward_only: false
     dtype: bfloat16
     router_replay:
@@ -627,6 +708,23 @@ critic:
       mode: disabled
       record_file: null
       replay_file: null
+      drift_metric: false
+      routing_reweight:
+        _target_: verl.workers.config.engine.RoutingReweightConfig
+        enabled: false
+        mode: none
+        system_alpha: 1.0
+        policy_beta: 1.0
+        policy_anchor: megatron_old
+        gamma_min: null
+      rspo_enabled: false
+      rspo_gamma_min: 0.8
+      regret_is_enabled: false
+      regret_is_lambda: 0.01
+      regret_is_min_weight: 0.05
+      token_dropout_enabled: false
+      token_dropout_max_layer_mismatch_ratio: 0.0
+      pinew_piold_drift_enabled: false
     qat:
       _target_: verl.workers.config.QATEngineConfig
       enable: false
@@ -980,6 +1078,7 @@ transfer_queue:
       local_buffer_size: 1073741824
       device_name: ''
 trainer:
+  math_reward_manager: false
   balance_batch: true
   total_epochs: 30
   total_training_steps: null
@@ -988,6 +1087,8 @@ trainer:
   logger:
   - console
   - wandb
+  log_gpu_util: true
+  gpu_util_sample_interval: 5
   log_val_generations: 0
   rollout_data_dir: null
   validation_data_dir: null

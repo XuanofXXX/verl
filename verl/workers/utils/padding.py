@@ -78,6 +78,14 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
         )
         data["routed_experts"] = routed_experts_nested
 
+    # Frozen router references retain full input-token alignment, including
+    # the final prompt position that predicts the first response token.
+    for key in ("old_router_probs", "old_native_experts", "routing_system_delta"):
+        reference = data.get(key, None)
+        if reference is not None and not reference.is_nested:
+            packed = index_first_axis(reference.unsqueeze(-1).flatten(0, 1), indices)
+            data[key] = torch.nested.nested_tensor_from_jagged(packed.squeeze(-1), offsets=cu_seqlens)
+
     # (bsz, seqlen, topk)
     teacher_logprobs = data.get("teacher_logprobs", None)
     teacher_ids = data.get("teacher_ids", None)

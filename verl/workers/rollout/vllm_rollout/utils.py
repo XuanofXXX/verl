@@ -260,6 +260,22 @@ class vLLMColocateWorkerExtension:
 
     def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
         """Update the weights of the rollout model."""
+        self._weight_sync_probe = None
+        if os.getenv("VERL_WEIGHT_SYNC_VERIFY", "0") == "1":
+            from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+
+            from verl.workers.rollout.vllm_rollout.weight_sync_probe import WeightSyncProbe
+
+            if (
+                peft_config
+                or self._is_qat_model
+                or self._is_modelopt_qat
+                or is_quantized_model(self.model_runner.vllm_config)
+            ):
+                raise ValueError("VERL_WEIGHT_SYNC_VERIFY supports unquantized base-weight reloads only")
+            self._weight_sync_probe = WeightSyncProbe(
+                self.model_runner.model, get_tensor_model_parallel_rank(), get_tensor_model_parallel_world_size()
+            )
         if self.device is None:
             # vLLM workers may leave self.device unset on non-CUDA platforms (e.g. NPU);
             # fall back to the worker's local rank on the current accelerator.
@@ -364,6 +380,12 @@ class vLLMColocateWorkerExtension:
                 for model, model_config in self._iter_all_models_with_config():
                     process_weights_after_loading(model, model_config, self.device)
 
+        if self._weight_sync_probe is not None:
+            try:
+                self._weight_sync_probe.finish()
+            finally:
+                self._weight_sync_probe = None
+
     def _apply_buffer_updates_all_models(self, buffer_updates, main_named_buffers):
         """Apply buffer updates to the main model and any synced MTP drafter.
 
@@ -416,6 +438,10 @@ class vLLMColocateWorkerExtension:
                     for model in self._iter_all_models():
                         model_updates = drop_tied_alias_updates(model, param_updates)
                         if peft_config is None:
+                            probe = getattr(self, "_weight_sync_probe", None)
+                            if probe is not None and model is self.model_runner.model:
+                                model_updates = list(model_updates)
+                                probe.capture(model_updates)
                             model.load_weights(model_updates)
                         else:
                             names = {n for n, _ in model.named_parameters(remove_duplicate=False)}

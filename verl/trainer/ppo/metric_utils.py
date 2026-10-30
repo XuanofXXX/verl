@@ -175,7 +175,7 @@ def infer_rollout_moe_num_experts(model_config: Any) -> int | None:
 
 def _compute_rollout_moe_load_balance_metrics_from_counts(
     load_counts: torch.Tensor | None,
-    prefix: str = "rollout/moe",
+    prefix: str = "load_balance",
 ) -> dict[str, Any]:
     if load_counts is None or load_counts.numel() == 0:
         return {}
@@ -186,12 +186,16 @@ def _compute_rollout_moe_load_balance_metrics_from_counts(
     deviation = load_matrix * num_experts - 1.0
     per_layer_max_vio = deviation.max(dim=1).values
     per_layer_min_vio = deviation.min(dim=1).values
+    per_layer_mean_load = load_matrix.mean(dim=1)
+    per_layer_cv = (load_matrix.std(dim=1) / per_layer_mean_load.clamp_min(torch.finfo(torch.float32).eps)).detach()
 
     metrics: dict[str, Any] = {}
     metrics[f"{prefix}/max_vio"] = per_layer_max_vio.max().detach().item()
     metrics[f"{prefix}/min_vio"] = per_layer_min_vio.min().detach().item()
     metrics[f"{prefix}/mean_max_vio"] = per_layer_max_vio.mean().detach().item()
     metrics[f"{prefix}/mean_min_vio"] = per_layer_min_vio.mean().detach().item()
+    metrics[f"{prefix}/cv"] = per_layer_cv.mean().item()
+    metrics[f"{prefix}/cv_max"] = per_layer_cv.max().item()
     return metrics
 
 
@@ -243,6 +247,11 @@ def _compute_rollout_moe_load_counts(
     response_mask = response_mask & ~is_last_valid
     selected = response_routed_experts[response_mask]
     selected = selected.detach().to(device="cpu", dtype=torch.long)
+    # R3 uses an all-negative row for the final generated token because vLLM
+    # never forwards that token and therefore has no routing decision for it.
+    # Exclude it from rollout load-balance statistics.
+    if selected.numel() > 0:
+        selected = selected[(selected >= 0).all(dim=(1, 2))]
     if selected.numel() == 0:
         return None
     if selected.min() < 0 or selected.max() >= num_experts:
@@ -322,11 +331,14 @@ def compute_moe_lb_metrics(
     moe_lb_metrics_interval: int,
     global_steps: int,
     accumulator: "RolloutMoELoadBalanceMetricsAccumulator",
-    prefix: str = "rollout/moe",
+    prefix: str = "load_balance",
 ) -> dict[str, Any]:
     """Accumulate routed-expert counts and emit MoE load-balance metrics every N steps.
 
-    Shared by rollout-side (`rollout/moe/`) and training-side (`actor/moe/`) logging.
+    Counts come from the per-trajectory `routed_expert_load_counts` that the
+    rollout worker pre-computes, so the controller never materializes the full
+    `routed_experts` tensor; they reflect the actor's routing at rollout time.
+    Emitted under the `load_balance/` prefix (cv, min_vio, max_vio, ...).
     Counts come from the per-trajectory `routed_expert_load_counts` that the
     rollout worker pre-computes, so the controller never materializes the full
     `routed_experts` tensor; they reflect the actor's routing at rollout time.
@@ -338,7 +350,7 @@ def compute_moe_lb_metrics(
     updated_moe_lb_metrics = False
     if counts is not None:
         # counts: [N_traj, num_layers, num_experts] -> [num_layers, num_experts].
-        if torch.is_nested(counts):
+        if isinstance(counts, torch.Tensor) and counts.is_nested:
             counts = torch.stack([c for c in counts.unbind()])
         if counts.dim() >= 3:
             counts = counts.sum(dim=0)
@@ -349,8 +361,8 @@ def compute_moe_lb_metrics(
 
     routed_expert_assignments = accumulator.total_assignments()
     metrics = accumulator.pop_metrics(prefix=prefix)
-    metrics[f"{prefix}/routed_experts_found"] = float(routed_expert_assignments > 0)
-    metrics[f"{prefix}/routed_expert_assignments"] = routed_expert_assignments
+    # metrics[f"{prefix}/routed_experts_found"] = float(routed_expert_assignments > 0)
+    # metrics[f"{prefix}/routed_expert_assignments"] = routed_expert_assignments
     if not updated_moe_lb_metrics and routed_expert_assignments == 0:
         accumulator.warn_skip_once(
             f"no_routed_expert_counts_{prefix.replace('/', '_')}",
@@ -402,7 +414,7 @@ class RolloutMoELoadBalanceMetricsAccumulator:
             self.load_counts = load_counts.clone()
         return True
 
-    def compute(self, prefix: str = "rollout/moe") -> dict[str, Any]:
+    def compute(self, prefix: str = "load_balance") -> dict[str, Any]:
         return _compute_rollout_moe_load_balance_metrics_from_counts(self.load_counts, prefix=prefix)
 
     def total_assignments(self) -> int:
@@ -413,7 +425,7 @@ class RolloutMoELoadBalanceMetricsAccumulator:
     def reset(self) -> None:
         self.load_counts = None
 
-    def pop_metrics(self, prefix: str = "rollout/moe") -> dict[str, Any]:
+    def pop_metrics(self, prefix: str = "load_balance") -> dict[str, Any]:
         metrics = self.compute(prefix=prefix)
         self.reset()
         return metrics
@@ -441,7 +453,8 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
             - critic/vf_explained_var: Explained variance of the value function (if use_critic=True)
             - response_length/mean, max, min, clip_ratio: Statistics about response lengths
             - prompt_length/mean, max, min, clip_ratio: Statistics about prompt lengths
-            - rollout/prompt_*: Prompt counts and all-correct/all-incorrect counts and ratios (1/0 accuracy)
+            - rollout/prompt_*: Prompt counts, all-correct/all-incorrect counts and ratios (1/0 accuracy),
+              and the ratio of prompts satisfying neither condition.
             - num_turns/mean, max, min: Statistics about the number of multi-turn conversations
     """
     sequence_score = batch.batch["token_level_scores"].sum(-1)
@@ -607,6 +620,9 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
                 "rollout/prompt_all_incorrect_count": all_incorrect,
                 "rollout/prompt_all_correct_ratio": all_correct / num_prompts if num_prompts else 0.0,
                 "rollout/prompt_all_incorrect_ratio": all_incorrect / num_prompts if num_prompts else 0.0,
+                "rollout/prompt_mixed_ratio": (
+                    (num_prompts - all_correct - all_incorrect) / num_prompts if num_prompts else 0.0
+                ),
             }
         )
 

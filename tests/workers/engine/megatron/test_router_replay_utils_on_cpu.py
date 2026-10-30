@@ -34,6 +34,12 @@ class _FakeRouter:
         self.target_topk_idx = topk_indices
         self.target_replay_mask = replay_mask
 
+    def set_drift_layer_idx(self, layer_idx):
+        self.drift_layer_idx = layer_idx
+
+    def set_native_baseline_indices(self, indices):
+        self.native_baseline_idx = indices
+
 
 @pytest.fixture(autouse=True)
 def _restore_router_registry():

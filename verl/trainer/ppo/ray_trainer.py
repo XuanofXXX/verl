@@ -1306,9 +1306,27 @@ class RayPPOTrainer:
         entropy = tu.get(output, "entropy")
         log_probs = tu.get(output, "log_probs")
         routed_experts = tu.get(output, "routed_experts")
+        old_router_probs = tu.get(output, "old_router_probs")
+        routing_system_delta = tu.get(output, "routing_system_delta")
+        # Megatron-native top-k under π_old; replayed in update passes as the
+        # baseline for the routing_drift/policy/* metric.
+        old_native_experts = tu.get(output, "old_native_experts")
         sum_pi_squared = tu.get(output, "sum_pi_squared") if calculate_sum_pi_squared else None
 
-        old_log_prob_mfu = tu.get(output, "metrics")["mfu"]
+        metrics_out = tu.get(output, "metrics")
+        old_log_prob_mfu = metrics_out["mfu"]
+        # This pass runs at rollout weights, so its routing_drift/* ratios
+        # (per-micro-batch lists) are the pure rollout↔Actor numerical
+        # component (no policy drift). Reduce to scalars like other metrics.
+        numeric_drift_metrics = reduce_metrics(
+            {
+                key.replace("/", "/numeric/", 1): value
+                for key, value in metrics_out.items()
+                if key.startswith(
+                    ("router/", "routing_drift/", "mismatch_ratio_per_layer/", "overlap_ratio_per_layer/")
+                )
+            }
+        )
         # step 4. No padding to padding
         entropy = no_padding_2_padding(entropy, batch_td)
         log_probs = no_padding_2_padding(log_probs, batch_td)
@@ -1318,11 +1336,17 @@ class RayPPOTrainer:
         result = {"old_log_probs": log_probs.float(), "entropys": entropy.float()}
         if routed_experts is not None:
             result["routed_experts"] = routed_experts
+        if routing_system_delta is not None:
+            result["routing_system_delta"] = routing_system_delta
+        if old_router_probs is not None:
+            result["old_router_probs"] = old_router_probs
+        if old_native_experts is not None:
+            result["old_native_experts"] = old_native_experts
         if sum_pi_squared is not None:
             result["sum_pi_squared"] = sum_pi_squared.float()
         old_log_prob = tu.get_tensordict(result)
         old_log_prob = DataProto.from_tensordict(old_log_prob)
-        return old_log_prob, old_log_prob_mfu
+        return old_log_prob, old_log_prob_mfu, numeric_drift_metrics
 
     def _update_actor(self, batch: DataProto) -> DataProto:
         rollout_config = self.config.actor_rollout_ref.rollout
@@ -1368,7 +1392,13 @@ class RayPPOTrainer:
         )
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
-        actor_output = rename_dict(actor_output, "actor/")
+        # Routing drift and per-layer groups stay unprefixed to match the numeric component
+        # logged by the old-logprob pass (routing_drift/numeric/*).
+        actor_output = rename_dict(
+            actor_output,
+            "actor/",
+            skip_prefix=("router/", "routing_drift/", "mismatch_ratio_per_layer/", "overlap_ratio_per_layer/"),
+        )
         # modify key name
         actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
         actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
@@ -1423,6 +1453,17 @@ class RayPPOTrainer:
             config=OmegaConf.to_container(self.config, resolve=True),
         )
 
+        # Optional GPU utilization monitor: a background NVML sampler that
+        # averages multiple in-iter samples. Logs `gpu_util/*` per step.
+        # See `verl/utils/profiler/gpu_util_monitor.py` for caveats (driver-node view).
+        gpu_util_monitor = None
+        if self.config.trainer.get("log_gpu_util", False):
+            from verl.utils.profiler.gpu_util_monitor import GpuUtilMonitor
+
+            gpu_util_monitor = GpuUtilMonitor(interval=self.config.trainer.get("gpu_util_sample_interval", 0.5))
+            gpu_util_monitor.setup()
+            gpu_util_monitor.start()
+
         self.global_steps = 0
 
         # load checkpoint and update weights before doing anything
@@ -1461,6 +1502,11 @@ class RayPPOTrainer:
             else False
         )
         next_step_profile = False
+
+        # Discard any samples accumulated during setup / val_before_train so the
+        # first per-step lap() reflects only the first training iteration.
+        if gpu_util_monitor is not None:
+            gpu_util_monitor.lap()
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
@@ -1573,6 +1619,25 @@ class RayPPOTrainer:
                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+                    actor_config = self.config.actor_rollout_ref.actor
+                    rspo_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
+                        "rspo_enabled", False
+                    )
+                    pinew_piold_drift_enabled = (
+                        actor_config.strategy == "megatron"
+                        and actor_config.megatron.router_replay.get("pinew_piold_drift_enabled", False)
+                    )
+                    reweight = (
+                        actor_config.megatron.router_replay.get("routing_reweight", {})
+                        if actor_config.strategy == "megatron"
+                        else {}
+                    )
+                    reweight_enabled = reweight.get("enabled", False) and reweight.get("mode", "none") != "none"
+                    if bypass_recomputing_logprobs and (rspo_enabled or pinew_piold_drift_enabled or reweight_enabled):
+                        raise ValueError(
+                            "RSPO and the π_new-vs-π_old router drift log require recomputing old log "
+                            "probabilities to cache old router probabilities."
+                        )
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
                         from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
@@ -1583,7 +1648,7 @@ class RayPPOTrainer:
                         )
                     else:  # Recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
-                            old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                            old_log_prob, old_log_prob_mfu, numeric_drift_metrics = self._compute_old_log_prob(batch)
                             entropys = old_log_prob.batch["entropys"]
                             response_masks = batch.batch["response_mask"]
                             actor_config = self.config.actor_rollout_ref.actor
@@ -1597,6 +1662,7 @@ class RayPPOTrainer:
                                 "actor/entropy": entropy_agg.detach().item(),
                                 "perf/mfu/actor_infer": old_log_prob_mfu,
                             }
+                            old_log_prob_metrics.update(numeric_drift_metrics)
                             metrics.update(old_log_prob_metrics)
                             old_log_prob.batch.pop("entropys")
                             if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
@@ -1798,6 +1864,10 @@ class RayPPOTrainer:
                     )
                 )
 
+                # Average GPU utilization sampled during this iteration.
+                if gpu_util_monitor is not None:
+                    metrics.update(gpu_util_monitor.lap())
+
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)
 
@@ -1809,6 +1879,8 @@ class RayPPOTrainer:
                     if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                         self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=True)
                     self._shutdown_dump_executor()
+                    if gpu_util_monitor is not None:
+                        gpu_util_monitor.shutdown()
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     return
@@ -1821,3 +1893,5 @@ class RayPPOTrainer:
 
         # Ensure dump executor is shut down when training loop ends without reaching is_last_step
         self._shutdown_dump_executor()
+        if gpu_util_monitor is not None:
+            gpu_util_monitor.shutdown()
