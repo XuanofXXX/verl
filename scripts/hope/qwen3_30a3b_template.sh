@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # GRPO | text | Megatron training | NVIDIA GPUs
-# Router-replay example on Qwen3-30B-A3B (MoE). See README for R2 vs R3 modes.
+# Shared MoE training template. Override MODEL_NAME / MODEL_PATH for other models.
+# Forward experiment-specific Hydra overrides without shell word splitting.
 EXPERIMENT_OVERRIDES=("$@")
 export TZ='Asia/Shanghai'
 time_stamp=$(date +"%m%d_%H%M%S")
 SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
 
-###################################### wandb sync ######################################
-# 训练结束后同步 offline tensorboard 日志到 wandb 云端（仅 head/单机节点会执行到此处）
-export WANDB_API_KEY='e1d7ed89da77c3823de2aa8290c04a1135197e4e'
-export NLTK_DATA="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl/data/IFBench/nltk_data"
+###################################### Experiment tracking ######################################
+# Always keep WandB logs (offline by default); optionally also enable SwanLab.
+# WANDB_MODE and SWANLAB_MODE are independent, so offline WandB can coexist with cloud SwanLab.
+# Read API keys from the launch environment before enabling xtrace.
 
-# { set +x; } 2>/dev/null
-# set -x
-# wandb sync --project "${project_name}" "${WANDB_DIR}"
+TRACKING_BACKENDS=(console tensorboard wandb)
+export WANDB_MODE="${WANDB_MODE:-offline}"
+if [[ -n "${SWANLAB_API_KEY:-}" ]]; then
+    TRACKING_BACKENDS+=(swanlab)
+    export SWANLAB_MODE="${SWANLAB_MODE:-cloud}"
+fi
+# Hydra accepts an unquoted list of backend names.
+TRACKING_LOGGERS="[$(IFS=,; echo "${TRACKING_BACKENDS[*]}")]"
+export NLTK_DATA="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl/data/IFBench/nltk_data"
 
 set -xeuo pipefail
 ###################################### Env prepare ######################################
@@ -141,7 +148,7 @@ VAL_FILES="[${_val_items}]"
 # its validation loop reaches TransferQueue with an empty key list.
 if [ -n "${_val_items}" ]; then
     validation_enabled=true
-    val_before_train=${VAL_BEFORE_TRAIN:-true}
+    val_before_train=${VAL_BEFORE_TRAIN:-false}
     test_freq=${TEST_FREQ:-15}
 else
     validation_enabled=false
@@ -154,6 +161,12 @@ echo "validation_enabled=${validation_enabled}; VAL_FILES=${VAL_FILES}; val_befo
 # TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/chenxinzhu/verl_megatron_fullyAsync/data_unify/rl_think_train_12k.parquet"}
 # TEST_DATA_PATH=${TEST_DATA_PATH:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/chenxinzhu/verl_megatron_fullyAsync/data_unify/rl_think_test_1k.parquet"}
 # export CUSTOM_REWARD_FUNCTION_PATH="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/chenxinzhu/verl_megatron_fullyAsync/training/reward_func.py"
+
+# Thinking 模式开关（True/False）。非空时同时下发：
+#   data.enable_thinking                       -> rl_dataset 超长 prompt 过滤时的长度计算
+#   +data.apply_chat_template_kwargs.enable_thinking -> AgentLoop 渲染 rollout prompt（真正生效）
+# 留空 = 两个都不传，走模型 chat template 自身默认。
+ENABLE_THINKING=${ENABLE_THINKING-}
 
 custom_reward_function_path=${CUSTOM_REWARD_FUNCTION_PATH:-}
 
@@ -178,22 +191,23 @@ lr_warmup_steps_ratio=${LR_WARMUP_STEPS_RATIO:-0.1}
 actor_pp=${ACTOR_PP:-1}
 actor_vpp=${ACTOR_VPP:-1}
 actor_tp=${ACTOR_TP:-1}
-actor_cp=${ACTOR_CP:-1}
-rollout_dp=${ROLLOUT_DP:-1}
+actor_cp=${ACTOR_CP:-8}
 actor_ep=${ACTOR_EP:-8}
 actor_etp=${ACTOR_ETP:-1}
-rollout_tp=${ROLLOUT_TP:-8}
+rollout_tp=${ROLLOUT_TP:-2}
 rollout_ep=${ROLLOUT_EP:-8}
+rollout_dp=${ROLLOUT_DP:-4} # 约束: expert_parallel_size == tensor_model_parallel_size * data_parallel_size
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
 
 # offload=${OFFLOAD:-True}
 PARAM_OFFLOAD=${PARAM_OFFLOAD:-True}
 REF_PARAM_OFFLOAD=${REF_PARAM_OFFLOAD:-True}
 OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-True}
-GRAD_OFFLOAD=${GRAD_OFFLOAD:-True}
 
-total_training_steps=${TOTAL_TRAINING_STEPS:-500}
-# total_training_epochs=${TOTAL_TRAINING_EPOCHS:-5}
+# Run by steps if TOTAL_TRAINING_STEPS is set; otherwise by TOTAL_TRAINING_EPOCHS
+# (1 epoch = len(train_dataset) // train_batch_size steps).
+total_training_steps=${TOTAL_TRAINING_STEPS:-}
+total_training_epochs=${TOTAL_TRAINING_EPOCHS:-}
 
 ########################### derived defaults ###########################
 actor_use_dynamic_bsz=True
@@ -238,7 +252,12 @@ TRAINER_MODE=${TRAINER_MODE:-sync}
 
 
 adv_estimator=${ADV_ESTIMATOR:-grpo}
+# DAPO: 默认按 acc 过滤组内得分完全相同的 prompt（含全对/全错），并补采样。
+# 关闭：FILTER_GROUPS_ENABLE=false；奖励函数需返回 acc，或改用 FILTER_GROUPS_METRIC=reward。
+filter_groups_enable=${FILTER_GROUPS_ENABLE:-true}
+filter_groups_metric=${FILTER_GROUPS_METRIC:-acc}
 policy_loss_mode=${POLICY_LOSS_MODE:-"vanilla"}
+loss_agg_mode=${LOSS_AGG_MODE:-"token-mean"}
 
 kl_coef=${KL_COEF:-0.0}
 use_kl_in_reward=${USE_KL_IN_REWARD:-False}
@@ -273,6 +292,8 @@ fi
 
 # R3
 [[ "$ROUTING_REPLAY_MODE" != "disabled" ]] && RUN_NAME+="_${ROUTING_REPLAY_MODE}"
+[[ "$ENABLE_RSPO" = "true" ]] && RUN_NAME+="_RSPOg${RSPO_GAMMA_MIN}"
+[[ "${ENABLE_POLICY_ROUTER_DRIFT,,}" = "true" ]] && RUN_NAME+="_piDrift"
 if [[ -n "${LOAD_BALANCE_TYPE:-}" ]]; then
     if [[ "${LOAD_BALANCE_TYPE:-}" == "*kl*" ]]; then
         RUN_NAME+="_lbKl_aux${MOE_AUX_LOSS_COEFF}"
@@ -289,6 +310,7 @@ PARALLEL_NAME=""
 [[ "$actor_pp"  != "1" ]] && PARALLEL_NAME+="pp${actor_pp}"
 [[ "$actor_vpp"  != "1" ]] && PARALLEL_NAME+="vp${actor_vpp}"
 [[ "$actor_tp"  != "1" ]] && PARALLEL_NAME+="tp${actor_tp}"
+[[ "$actor_cp"  != "1" ]] && PARALLEL_NAME+="cp${actor_cp}"
 [[ "$actor_ep"  != "1" ]] && PARALLEL_NAME+="ep${actor_ep}"
 [[ "$actor_etp" != "1" ]] && PARALLEL_NAME+="etp${actor_etp}"
 
@@ -297,7 +319,7 @@ LENGTH_NAME="pl$((max_prompt_length / 1024))rl$((max_response_length / 1024))"
 
 world_size=$(($NNODES * 8))
 RUN_NAME="${RUN_NAME}_${PARALLEL_NAME}_${LENGTH_NAME}_${ROLLOUT_NAME}_g${world_size}"
-export WANDB_RUN_NAME=$RUN_NAME
+export WANDB_RUN_NAME="${WANDB_RUN_NAME:-${RUN_NAME}}"
 VERL_OUTPUT_DIR=${VERL_OUTPUT_DIR:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl/output"}
 # 多机时各节点本地 time_stamp 不同（启动差 1 秒就分裂成多个目录）。
 # head(rank0) 把时间戳写到共享盘上的固定文件，worker(rank>0) 读它，保证全集群
@@ -323,11 +345,22 @@ else
     [[ -n "${AFO_APPID:-}" ]] && exp_name+="_${AFO_APPID}"
 fi
 
-project_name=${PROJECT_NAME:-MoE_RL}
+project_name=${PROJECT_NAME:-${WANDB_PROJECT:-MoE_RL}}
+
+# Mirror experiment metadata only when the corresponding SwanLab variable is unset.
+# Explicit empty values (e.g. SWANLAB_TAGS="") intentionally suppress inheritance.
+export SWANLAB_PROJ_NAME="${SWANLAB_PROJ_NAME-${project_name}}"
+export SWANLAB_EXP_NAME="${SWANLAB_EXP_NAME-${WANDB_RUN_NAME}}"
+export SWANLAB_TAGS="${SWANLAB_TAGS-${WANDB_TAGS-}}"
+export SWANLAB_GROUP="${SWANLAB_GROUP-${WANDB_RUN_GROUP-}}"
+export SWANLAB_JOB_TYPE="${SWANLAB_JOB_TYPE-${WANDB_JOB_TYPE-}}"
+export SWANLAB_DESCRIPTION="${SWANLAB_DESCRIPTION-${WANDB_NOTES-}}"
+export SWANLAB_WORKSPACE="${SWANLAB_WORKSPACE-${WANDB_ENTITY-}}"
 
 VERL_DIR=${VERL_DIR:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl"}
 RUNTIME_ENV=${RUNTIME_ENV:-"${VERL_DIR}/verl/trainer/runtime_env.yaml"}
 
+# Experiments may select a different Hydra config directory and entry point.
 VERL_CONFIG_PATH=${VERL_CONFIG_PATH:-"${VERL_DIR}/verl/trainer/config"}
 VERL_CONFIG_NAME=${VERL_CONFIG_NAME:-ppo_megatron_trainer.yaml}
 RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
@@ -350,6 +383,8 @@ LOG_DIR=${VERL_OUTPUT_DIR}/${exp_name}
 CKPTS_DIR=${LOG_DIR}/checkpoint
 export TENSORBOARD_DIR="${LOG_DIR}/tensorboard_logs"
 export WANDB_DIR="${LOG_DIR}"
+# Export before ray start so the driver and V1 trainer inherit this on every node.
+export SWANLAB_LOG_DIR="${SWANLAB_LOG_DIR:-${SWANLAB_LOGDIR:-${LOG_DIR}/swanlog}}"
 ROLLOUT_DATA_DIR="${LOG_DIR}/rollout_data"
 VAL_DATA_DIR="${LOG_DIR}/val_data"
 
@@ -358,13 +393,13 @@ VAL_DATA_DIR="${LOG_DIR}/val_data"
 #   session/                - 软链到 /tmp/ray/session_latest/logs（ray 进程日志，训练中可见）
 #   worker_N_bootstrap.log  - 各 worker 节点启动 env dump（替代重复的 log_rankN.log）
 # rank0 仍保留 log_rank0.log 作为本节点启动记录（env dump + train cmd + nvidia-smi）。
-RAY_LOGS_DIR="${LOG_DIR}/ray_logs"
+# Ray logs stay on each node; this template does not stream or persist copies.
 # DRIVER_LOG="${RAY_LOGS_DIR}/driver.log"
 LOG_FILE=${LOG_DIR}/log_rank${node_rank}.log
 
 # 预先创建输出目录（重定向到 LOG_DIR 时父目录必须存在）
 mkdir -p "${LOG_DIR}"
-mkdir -p "${CKPTS_DIR}" "${TENSORBOARD_DIR}" "${ROLLOUT_DATA_DIR}" "${VAL_DATA_DIR}" "${RAY_LOGS_DIR}"
+mkdir -p "${CKPTS_DIR}" "${TENSORBOARD_DIR}" "${ROLLOUT_DATA_DIR}" "${VAL_DATA_DIR}"
 echo "LOG_DIR: ${LOG_DIR}"
 
 
@@ -388,8 +423,6 @@ fi
 # ----- data -----
 DATA=(
     data.shuffle=True
-    data.enable_thinking=${ENABLE_THINKING:-False}
-    +data.apply_chat_template_kwargs.enable_thinking=${ENABLE_THINKING:-False}
     data.trust_remote_code=${TRUST_REMOTE_CODE:-False}
 
     data.train_files="$TRAIN_DATA_PATH"
@@ -404,11 +437,19 @@ DATA=(
     # data.filter_overlong_prompts_workers=1
 )
 
+# ENABLE_THINKING=True/False 时才下发 thinking 相关 override（见上方变量定义处注释）
+if [ -n "${ENABLE_THINKING}" ]; then
+    DATA+=(
+        "data.enable_thinking=${ENABLE_THINKING}"
+        "+data.apply_chat_template_kwargs.enable_thinking=${ENABLE_THINKING}"
+    )
+fi
+
 # ----- algorithm -----
 ALGORITHM=(
     algorithm.adv_estimator=${adv_estimator}
-    algorithm.filter_groups.enable=${FILTER_GROUPS_ENABLE:-false}
-    algorithm.filter_groups.metric=${FILTER_GROUPS_METRIC:-acc}
+    algorithm.filter_groups.enable=${filter_groups_enable}
+    algorithm.filter_groups.metric=${filter_groups_metric}
     algorithm.kl_ctrl.kl_coef=${kl_coef}
     algorithm.use_kl_in_reward=${use_kl_in_reward}
     # algorithm.norm_adv_by_std_in_grpo=${norm_adv_by_std_in_grpo:-True}
@@ -449,7 +490,7 @@ MODEL=(
 # ----- actor_rollout_ref.actor -----
 ACTOR=(
     actor_rollout_ref.actor.policy_loss.loss_mode=${policy_loss_mode}
-    actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode:-token-mean}
+    actor_rollout_ref.actor.loss_agg_mode=${loss_agg_mode}
     actor_rollout_ref.actor.optim.lr=${actor_lr}
     actor_rollout_ref.actor.ppo_mini_batch_size=${ppo_mini_batch_size}
     actor_rollout_ref.actor.optim.lr_warmup_steps_ratio=${lr_warmup_steps_ratio}
@@ -552,8 +593,8 @@ fi
 # ----- actor_rollout_ref.rollout -----
 ROLLOUT=(
     actor_rollout_ref.rollout.name=vllm
-    actor_rollout_ref.rollout.data_parallel_size=${rollout_dp}
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${log_prob_micro_batch_size_per_gpu}
+    actor_rollout_ref.rollout.data_parallel_size=${rollout_dp}
     actor_rollout_ref.rollout.tensor_model_parallel_size=${rollout_tp}
     actor_rollout_ref.rollout.expert_parallel_size=${rollout_ep}
     actor_rollout_ref.rollout.mode=async
@@ -603,25 +644,59 @@ TRAINER=(
     trainer.v1.trainer_mode=${TRAINER_MODE}
     trainer.critic_warmup=0
     trainer.balance_batch=${trainer_balance_batch}
-    trainer.logger='["console","tensorboard","wandb"]'
+    trainer.logger="${TRACKING_LOGGERS}"
     trainer.project_name="${project_name}"
     trainer.experiment_name="${exp_name}"
     trainer.n_gpus_per_node=8
     trainer.nnodes="${NNODES}"
     trainer.save_freq=60
     trainer.test_freq=${test_freq}
-    trainer.total_training_steps=${total_training_steps}
     trainer.default_local_dir="${CKPTS_DIR}"
     +trainer.rollout_data_dir="${ROLLOUT_DATA_DIR}"
     +trainer.validation_data_dir="${VAL_DATA_DIR}"
     trainer.resume_mode=auto
 )
 
+# Horizontally: steps take priority over epochs; if neither is set, default to 500 steps
+if [ -n "${total_training_steps}" ]; then
+    TRAINER+=(trainer.total_training_steps=${total_training_steps})
+elif [ -n "${total_training_epochs}" ]; then
+    TRAINER+=(trainer.total_epochs=${total_training_epochs})
+else
+    TRAINER+=(trainer.total_training_steps=500)
+fi
+
 EXTRA=(
+    # 每节点工具/奖励评测共用的 CPU 槽位；显式传给所有 Ray actor，避免远程节点漏掉环境变量。
+    "++ray_kwargs.ray_init.runtime_env.env_vars.CODECONTESTS_LOCAL_CONCURRENCY='${CODECONTESTS_LOCAL_CONCURRENCY:-32}'"
     # PYTHONUNBUFFERED 改走 runtime_env.yaml 的 env_vars 注入（ray job submit --runtime-env），
     # 不再用 ++ray_kwargs.ray_init.runtime_env.env_vars.* —— 那会在 hydra struct 模式下与
     # main_ppo.py 运行时注入 TRANSFER_QUEUE_ENABLE 冲突（ConfigKeyError: not in struct）。
 )
+
+# Optional per-experiment vLLM throughput log.
+if [[ "${VLLM_STATS_TO_FILE:-1}" == "1" ]]; then
+    VLLM_STATS_CONFIG="${LOG_DIR}/vllm_logging_rank${node_rank}.json"
+    cat > "${VLLM_STATS_CONFIG}" <<EOF
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "formatters": {"plain": {"format": "%(asctime)s [pid=%(process)d] %(message)s"}},
+  "handlers": {
+    "console": {"class": "logging.StreamHandler", "formatter": "plain", "stream": "ext://sys.stdout"},
+    "stats": {"class": "logging.FileHandler", "formatter": "plain", "filename": "${LOG_DIR}/rollout.log"}
+  },
+  "loggers": {
+    "vllm": {"handlers": ["console"], "level": "INFO", "propagate": false},
+    "vllm.v1.metrics.loggers": {"handlers": ["stats"], "level": "INFO", "propagate": false}
+  }
+}
+EOF
+    EXTRA+=(
+        "++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_LOGGING_CONFIG_PATH='${VLLM_STATS_CONFIG}'"
+        "actor_rollout_ref.rollout.disable_log_stats=false"
+    )
+fi
 
 # ----- separate async resource allocation and weight synchronization -----
 if [[ "${TRAINER_MODE}" == "separate_async" ]]; then
@@ -761,16 +836,12 @@ build_train_cmd() {
 }
 
 
-################## cat to LOG_FILE
-# 多机 worker 节点（rank>0）的启动信息写到 ray_logs/worker_N_bootstrap.log，
-# 不再生成与 rank0 重复的 log_rankN.log；rank0 仍用 log_rank0.log。
-if [ "$MULTI_NODE" = "1" ] && [ "$node_rank" != "0" ]; then
-    LOG_FILE="${RAY_LOGS_DIR}/worker_${node_rank}_bootstrap.log"
-fi
+################## per-node bootstrap log
+# Each node writes log_rank<N>.log in the shared run directory.
 
 {
 echo "===== env dump $(date) ====="
-env
+env | sed -E 's/^(SWANLAB_API_KEY|WANDB_API_KEY)=.*/\1=<redacted>/'
 } >> "$LOG_FILE"
 
 {
@@ -817,15 +888,6 @@ if [ "$MULTI_NODE" = "1" ]; then
             sleep 5
         done
 
-        # ray 进程日志实时可见到共享盘：跨物理机软链失效（/tmp/ray 只在本机解析），
-        # 改用 tail -F 流式拷贝到共享盘真实文件。-F 大写：源文件缺失时等待、轮转时续跟（非 -f）。
-        # 注意：glob 在启动时展开，运行中新产生的 worker-*.err 不会被跟随，
-        # 全量兜底见下方 ray stop 前的 cp -rL。
-        mkdir -p "${RAY_LOGS_DIR}/session"
-        stdbuf -oL tail -F /tmp/ray/session_latest/logs/*.err /tmp/ray/session_latest/logs/*.out \
-            2>/dev/null >> "${RAY_LOGS_DIR}/session/head_stream.log" &
-        RAY_TAIL_PID=$!
-
         TRAIN_CMD=$(build_train_cmd)
         # ray job submit CLI 不支持 --exclude（只有 --runtime-env / --runtime-env-json）。
         # 排除大目录靠两点：根目录 .rayignore（Ray 打包时无条件读取）+ runtime_env.yaml 的 excludes。
@@ -836,16 +898,6 @@ if [ "$MULTI_NODE" = "1" ]; then
             -- bash -c "export PYTHONUNBUFFERED=1; ${TRAIN_CMD} 2>&1 | tee -a \"${LOG_FILE}\""
             # -- bash -c "export PYTHONUNBUFFERED=1; ${TRAIN_CMD}" >> "${LOG_FILE}" 2>&1
 
-        # 兜底拷贝完整 ray 日志：运行期 head_stream.log 只跟启动时已有的文件，
-        # 此处补全全量（含运行中新产生的 worker-*.err）+ 死后快照。
-        mkdir -p "${RAY_LOGS_DIR}/persisted"
-        cp -rL /tmp/ray/session_latest/logs/*.err "${RAY_LOGS_DIR}/persisted/" 2>/dev/null || true
-        cp -rL /tmp/ray/session_latest/logs/gcs_server.out /tmp/ray/session_latest/logs/raylet.err \
-            "${RAY_LOGS_DIR}/persisted/" 2>/dev/null || true
-
-        # 停掉运行期流式 tail：ray stop 后源文件消失，避免 -F 重试刷屏
-        kill $RAY_TAIL_PID 2>/dev/null || true
-
         ray stop
         sleep 10
         echo "FINISH"
@@ -854,13 +906,7 @@ if [ "$MULTI_NODE" = "1" ]; then
         num_gpus=$(nvidia-smi --query-gpu=gpu_name --format=csv,noheader | wc -l)
         ray start --address="${master_addr}" --num-gpus=$num_gpus
         echo "Ray worker node started: $(date)"
-        # ray 进程日志实时可见到共享盘：跨物理机软链失效，改用 tail -F 流式拷贝
-        # （worker 无 post-mortem cp，运行中新产生的 worker-*.err 不被跟随，
-        #   需要时把下面 tail -F 换成后台 cp -rL 循环）
-        mkdir -p "${RAY_LOGS_DIR}/session_${node_rank}"
-        stdbuf -oL tail -F /tmp/ray/session_latest/logs/*.err /tmp/ray/session_latest/logs/*.out \
-            2>/dev/null >> "${RAY_LOGS_DIR}/session_${node_rank}/worker_stream.log" &
-        # 保持进程运行以便查看日志
+        # Keep the worker node alive while the head runs training.
         tail -f /dev/null
     fi
 else

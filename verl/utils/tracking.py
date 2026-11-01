@@ -137,7 +137,7 @@ class Tracking:
             import swanlab
 
             SWANLAB_API_KEY = os.environ.get("SWANLAB_API_KEY", None)
-            SWANLAB_LOG_DIR = os.environ.get("SWANLAB_LOG_DIR", "swanlog")
+            SWANLAB_LOG_DIR = os.environ.get("SWANLAB_LOG_DIR", os.environ.get("SWANLAB_LOGDIR", "swanlog"))
             SWANLAB_MODE = os.environ.get("SWANLAB_MODE", "cloud")
             if SWANLAB_API_KEY:
                 swanlab.login(SWANLAB_API_KEY)  # NOTE: previous login information will be overwritten
@@ -145,8 +145,13 @@ class Tracking:
             if config is None:
                 config = {}  # make sure config is not None, otherwise **config will raise error
             swanlab.init(
-                project=project_name,
-                experiment_name=experiment_name,
+                project=os.environ.get("SWANLAB_PROJ_NAME", project_name),
+                experiment_name=os.environ.get("SWANLAB_EXP_NAME", experiment_name),
+                workspace=os.environ.get("SWANLAB_WORKSPACE") or None,
+                tags=[tag.strip() for tag in os.environ.get("SWANLAB_TAGS", "").split(",") if tag.strip()],
+                group=os.environ.get("SWANLAB_GROUP") or None,
+                job_type=os.environ.get("SWANLAB_JOB_TYPE") or None,
+                description=os.environ.get("SWANLAB_DESCRIPTION") or None,
                 config={"FRAMEWORK": "verl", **config},
                 logdir=SWANLAB_LOG_DIR,
                 mode=SWANLAB_MODE,
