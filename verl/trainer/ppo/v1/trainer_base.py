@@ -163,9 +163,16 @@ class PPOTrainer(ABC):
         # their filtering semantics and can consume algorithm.filter_groups through their own config.
         if not has_custom_sampler:
             filter_groups_metric = self._resolve_filter_groups_metric()
+            filter_groups = self.config.algorithm.get("filter_groups", None)
+            max_filtered_prompts_per_step = 0
+            if filter_groups_metric is not None:
+                max_filtered_prompts_per_step = filter_groups.get("max_filtered_prompts_per_step", None)
+                if max_filtered_prompts_per_step is None:
+                    max_filtered_prompts_per_step = self.config.data.train_batch_size
             sync_refill_failed_groups = bool(sampler_config.get("sync_refill_failed_groups", False))
             replay_buffer_kwargs.update(
                 filter_groups_metric=filter_groups_metric,
+                max_filtered_prompts_per_step=max_filtered_prompts_per_step,
                 sync_refill_failed_groups=sync_refill_failed_groups,
             )
             if sampler_cls is ReplayBuffer:
@@ -205,7 +212,8 @@ class PPOTrainer(ABC):
         if max_num_gen_batches > 0:
             logger.warning(
                 "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 ReplayBuffer; "
-                "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
+                "use max_filtered_prompts_per_step to cap DAPO filtering, or max_inflight_gen_batches "
+                "to bound concurrent Sync DAPO generation.",
                 max_num_gen_batches,
             )
         return str(filter_metric)

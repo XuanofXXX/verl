@@ -14,6 +14,7 @@
 
 from unittest.mock import patch
 
+import pytest
 from omegaconf import OmegaConf
 
 from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
@@ -88,6 +89,7 @@ def test_custom_sampler_skips_builtin_filter_groups_validation():
     assert "gen_batch_size" not in sampler.kwargs
     assert "max_inflight_gen_batches" not in sampler.kwargs
     assert "sync_refill_failed_groups" not in sampler.kwargs
+    assert "max_filtered_prompts_per_step" not in sampler.kwargs
 
 
 def test_builtin_filter_groups_uses_default_inflight_limit():
@@ -107,6 +109,17 @@ def test_builtin_filter_groups_forwards_configured_inflight_limit():
     sampler = trainer._build_replay_buffer()
 
     assert sampler.max_inflight_gen_batches == 3
+
+
+@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async", "separate_async"])
+@pytest.mark.parametrize("configured,expected", [(None, 64), (0, 0), (32, 32)])
+def test_builtin_filter_groups_forwards_step_cap(trainer_mode, configured, expected):
+    trainer = _trainer_with_filter_groups(
+        {"enable": True, "metric": "acc", "max_filtered_prompts_per_step": configured}, trainer_mode=trainer_mode
+    )
+    assert trainer._build_replay_buffer().max_filtered_prompts_per_step == expected
+    trainer.config.algorithm.filter_groups.enable = False
+    assert trainer._build_replay_buffer().max_filtered_prompts_per_step == 0
 
 
 def test_builtin_sync_failure_refill_forces_single_prompt_generation():
@@ -160,6 +173,7 @@ def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured()
 
     warning.assert_called_once_with(
         "algorithm.filter_groups.max_num_gen_batches=%s is ignored by the built-in V1 ReplayBuffer; "
-        "use max_inflight_gen_batches to bound concurrent Sync DAPO generation.",
+        "use max_filtered_prompts_per_step to cap DAPO filtering, or max_inflight_gen_batches "
+        "to bound concurrent Sync DAPO generation.",
         10,
     )

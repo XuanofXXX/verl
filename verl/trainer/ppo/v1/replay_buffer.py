@@ -133,6 +133,9 @@ class ReplayBuffer:
         gen_batch_size (int, optional): Dataloader fetch granularity for refill dispatches.
         max_inflight_gen_batches (int): Maximum Sync DAPO prompt batches concurrently pending or running.
         sync_refill_failed_groups (bool): Whether sync sampling replaces failed groups with no trajectories.
+        max_filtered_prompts_per_step (int): Maximum DAPO prompt groups discarded per global step across
+            all sampling calls. Zero disables the cap. Once exhausted, retain subsequent finished groups;
+            staleness and failure handling remain active.
     """
 
     def __init__(
@@ -149,6 +152,7 @@ class ReplayBuffer:
         gen_batch_size: int | None = None,
         max_inflight_gen_batches: int = 1,
         sync_refill_failed_groups: bool = False,
+        max_filtered_prompts_per_step: int = 0,
     ):
         self.trainer_mode = trainer_mode
         self.trainer_config = trainer_config
@@ -162,6 +166,11 @@ class ReplayBuffer:
         self.gen_batch_size = gen_batch_size
         self.max_inflight_gen_batches = max_inflight_gen_batches
         self.sync_refill_failed_groups = sync_refill_failed_groups
+        self.max_filtered_prompts_per_step = max_filtered_prompts_per_step
+        if type(max_filtered_prompts_per_step) is not int or max_filtered_prompts_per_step < 0:
+            raise ValueError("max_filtered_prompts_per_step must be a non-negative integer")
+        self._filter_budget_step: dict[str, int] = {}
+        self._filtered_prompts_per_step: dict[str, int] = defaultdict(int)
 
         if self.max_off_policy_threshold is not None:
             assert isinstance(self.max_off_policy_threshold, int) and self.max_off_policy_threshold > 0, (
@@ -315,6 +324,24 @@ class ReplayBuffer:
         filtered_rewards = {uid: reward for uid, reward in classification_cache.items() if reward is not None}
         return set(filtered_rewards), Counter(filtered_rewards.values())
 
+    def _bounded_dapo_filtered_keys(self, global_steps: int, partition_id: str) -> tuple[set[str], Counter]:
+        """Preview filtering within the shared step budget; only actual eviction spends it."""
+        if partition_id == "val" or not self.max_filtered_prompts_per_step:
+            return self._dapo_filtered_keys(partition_id)
+        if self._filter_budget_step.get(partition_id) != global_steps:
+            self._filter_budget_step[partition_id] = global_steps
+            self._filtered_prompts_per_step[partition_id] = 0
+        remaining = self.max_filtered_prompts_per_step - self._filtered_prompts_per_step[partition_id]
+        if remaining <= 0:
+            return set(), Counter()
+        dapo_uids, dapo_counts = self._dapo_filtered_keys(partition_id)
+        if len(dapo_uids) <= remaining:
+            return dapo_uids, dapo_counts
+        # Stable selection keeps repeated availability checks consistent before eviction.
+        selected = set(sorted(dapo_uids)[:remaining])
+        cache = self._dapo_classification_cache[partition_id]
+        return selected, Counter(cache[uid] for uid in selected)
+
     def _terminal_eviction_reasons(
         self, global_steps: int, partition_id: str
     ) -> tuple[set[str], set[str], set[str], Counter]:
@@ -327,7 +354,7 @@ class ReplayBuffer:
         if partition_id == "val":
             return set(), set(), set(), Counter()
 
-        dapo_uids, dapo_counts = self._dapo_filtered_keys(partition_id)
+        dapo_uids, dapo_counts = self._bounded_dapo_filtered_keys(global_steps, partition_id)
         failed_uids = set()
         if self.sync_refill_failed_groups:
             materializable_uids = {key.split("_")[0] for key in self.partitions[partition_id]}
@@ -379,6 +406,18 @@ class ReplayBuffer:
             metrics[f"{prefix}/rollout_failure/evicted_samples"] = len(failed_uids)
 
         self._clear_groups(partition_id, evicted_uids)
+        if dapo_uids and self.max_filtered_prompts_per_step:
+            self._filtered_prompts_per_step[partition_id] += len(dapo_uids)
+            if self._filtered_prompts_per_step[partition_id] == self.max_filtered_prompts_per_step:
+                metrics[f"{prefix}/filter_groups/limit_reached"] = 1
+                logger.warning(
+                    "DAPO filtering reached max_filtered_prompts_per_step=%s at step %s (%s); "
+                    "keeping subsequent finished groups, including zero-variance groups. "
+                    "Staleness and failure handling remain active.",
+                    self.max_filtered_prompts_per_step,
+                    global_steps,
+                    partition_id,
+                )
         return evicted_uids, len(stale_uids), len(dapo_uids), metrics
 
     def _select_prompt_uids(
@@ -536,7 +575,7 @@ class ReplayBufferAsync(ReplayBuffer):
             return set(), set(), set(), Counter()
 
         stale_uids = self._stale_terminal_keys(global_steps, partition_id)
-        dapo_uids, dapo_counts = self._dapo_filtered_keys(partition_id)
+        dapo_uids, dapo_counts = self._bounded_dapo_filtered_keys(global_steps, partition_id)
         return stale_uids, dapo_uids, set(self.failure_keys[partition_id]), dapo_counts
 
     def _has_enough_samples(

@@ -95,6 +95,11 @@ algorithm:
     # Maximum number of generation batches; non-positive values mean no upper limit
     max_num_gen_batches: 0
 
+    # V1: maximum zero-variance prompt groups filtered per global step; null uses data.train_batch_size.
+    # Set 0 for unlimited filtering, or a positive integer for a fixed cap.
+    # Once exhausted, keep subsequent finished groups to fill the batch. Failure/staleness rules still apply.
+    max_filtered_prompts_per_step: null
+
     # Maximum Sync DAPO prompt batches concurrently in flight, measured in train-batch units
     max_inflight_gen_batches: 1
 

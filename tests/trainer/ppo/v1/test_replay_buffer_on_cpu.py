@@ -62,6 +62,7 @@ def _make_rb(
     gen_batch_size: int = 1,
     max_inflight_gen_batches: int = 1,
     sync_refill_failed_groups: bool = False,
+    max_filtered_prompts_per_step: int = 0,
 ) -> ReplayBuffer:
     """Construct a ReplayBuffer with defaults that keep generic samples on-policy."""
     replay_buffer_cls = ReplayBuffer if trainer_mode == "sync" else ReplayBufferAsync
@@ -78,6 +79,7 @@ def _make_rb(
         gen_batch_size=gen_batch_size,
         max_inflight_gen_batches=max_inflight_gen_batches,
         sync_refill_failed_groups=sync_refill_failed_groups,
+        max_filtered_prompts_per_step=max_filtered_prompts_per_step,
     )
 
 
@@ -749,12 +751,14 @@ def test_validation_never_drops_terminal_groups(tq_init):
         max_off_policy_threshold=1,
         refill_fn=refiller,
         filter_groups_metric="acc",
+        max_filtered_prompts_per_step=1,
     )
     try:
         batch, metrics = rb.sample(global_steps=5, partition_id=partition_id, batch_size=2)
         assert _uids_of(batch.keys) == {stale_dapo.uid, stale_failure.uid}
         assert refiller.calls == []
         assert metrics == {}
+        assert rb._filtered_prompts_per_step.get(partition_id, 0) == 0
     finally:
         _clear_partition(partition_id)
 
@@ -907,6 +911,123 @@ def test_async_dapo_refills_exact_missing_count(tq_init, partition_id):
         assert all_same.uid not in sampled_uids
         assert mixed.uid in sampled_uids
         assert refiller.calls == [1]
+        assert metrics["validation/filter_groups/evicted_samples"] == 1
+    finally:
+        _clear_partition(partition_id)
+
+
+@pytest.mark.parametrize("trainer_mode", ["sync", "colocate_async", "separate_async"])
+def test_dapo_cap_finishes_even_when_every_refill_has_zero_variance(tq_init, partition_id, trainer_mode):
+    from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
+
+    specs = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0]) for _ in range(2)]
+    _produce(partition_id, specs).join_and_check()
+    refiller = FakeRefiller(partition_id, global_steps=1, sessions=2, rewards=[0.0, 0.0])
+    rb = _make_rb(
+        trainer_mode=trainer_mode,
+        refill_fn=refiller,
+        filter_groups_metric="acc",
+        max_filtered_prompts_per_step=3,
+    )
+    consumer = SampleConsumer(rb, partition_id, batch_size=2, global_steps=1)
+    try:
+        consumer.start()
+        batch = consumer.result_or_raise(timeout=10)
+        assert len(_uids_of(batch.keys)) == 2
+        assert consumer.metrics["validation/filter_groups/evicted_samples"] == 3
+        assert consumer.metrics["validation/filter_groups/limit_reached"] == 1
+        assert consumer.metrics[DAPO_FILTERED_REWARD_COUNTS_KEY] == {0.0: 3}
+        assert sum(refiller.calls) <= 6  # Sync requests up to two replacements per filtered group.
+    finally:
+        _clear_partition(partition_id)
+
+
+@pytest.mark.parametrize("trainer_mode", ["colocate_async", "separate_async"])
+def test_dapo_cap_shared_by_prepare_and_minibatches_resets_next_step(tq_init, partition_id, trainer_mode):
+    specs = [PromptSpec(uid=_uid(), status="finished", sessions=2, rewards=[0.0, 0.0]) for _ in range(3)]
+    _produce(partition_id, specs).join_and_check()
+    refiller = FakeRefiller(partition_id, global_steps=1, sessions=2, rewards=[0.0, 0.0])
+    rb = _make_rb(
+        trainer_mode=trainer_mode,
+        refill_fn=refiller,
+        filter_groups_metric="acc",
+        max_filtered_prompts_per_step=2,
+    )
+    try:
+        # Previewing availability must not spend the budget or submit any replacements.
+        assert rb.get_sampleable_count(1, partition_id) == 1
+        assert rb.get_sampleable_count(1, partition_id) == 1
+        assert refiller.calls == []
+        _, prepare_metrics = rb.wait_for_sampleable(1, partition_id, 1)
+        assert prepare_metrics["validation/filter_groups/evicted_samples"] == 2
+        for _ in range(2):
+            batch, metrics = rb.sample(1, partition_id, 1)
+            assert len(_uids_of(batch.keys)) == 1
+            assert metrics == {}
+        assert refiller.calls == [2]
+        # One group remains. A new global step restores the budget and filters its replacements too.
+        batch, metrics = rb.sample(2, partition_id, 1)
+        assert len(_uids_of(batch.keys)) == 1
+        assert metrics["validation/filter_groups/evicted_samples"] == 2
+        assert metrics["validation/filter_groups/limit_reached"] == 1
+        assert sum(refiller.calls) == 4
+    finally:
+        _clear_partition(partition_id)
+
+
+def test_dapo_cap_preserves_staleness_and_failure_eviction(tq_init, partition_id):
+    specs = [PromptSpec(uid=_uid(), status="finished", sessions=2, global_steps=5, rewards=[0.0, 0.0])]
+    _produce(partition_id, specs).join_and_check()
+    refiller = FakeRefiller(partition_id, global_steps=5, sessions=2, rewards=[0.0, 0.0])
+    rb = _make_rb(
+        trainer_mode="separate_async",
+        max_off_policy_threshold=1,
+        refill_fn=refiller,
+        filter_groups_metric="acc",
+        max_filtered_prompts_per_step=1,
+    )
+    try:
+        rb.sample(5, partition_id, 1)  # Spend the DAPO budget.
+        stale = PromptSpec(uid=_uid(), status="finished", sessions=2, global_steps=0, rewards=[0.0, 0.0])
+        failed = PromptSpec(uid=_uid(), status="failure", sessions=0, global_steps=5)
+        _produce(partition_id, [stale, failed]).join_and_check()
+        batch, metrics = rb.sample(5, partition_id, 2)
+        assert len(_uids_of(batch.keys)) == 2
+        assert not ({stale.uid, failed.uid} & _uids_of(batch.keys))
+        assert metrics["validation/off_policy/evicted_samples"] == 1
+        assert metrics["validation/rollout_failure/evicted_samples"] == 1
+        assert "validation/filter_groups/evicted_samples" not in metrics
+        assert refiller.calls == [1, 2]
+    finally:
+        _clear_partition(partition_id)
+
+
+@pytest.mark.parametrize("limit", [-1, 1.5, True])
+def test_dapo_cap_rejects_invalid_limits(limit):
+    with pytest.raises(ValueError, match="max_filtered_prompts_per_step"):
+        _make_rb(max_filtered_prompts_per_step=limit)
+
+
+def test_dapo_cap_histogram_counts_only_evicted_groups(tq_init, partition_id):
+    from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
+
+    specs = [
+        PromptSpec(uid="cap-a", status="finished", sessions=2, rewards=[0.0, 0.0]),
+        PromptSpec(uid="cap-b", status="finished", sessions=2, rewards=[1.0, 1.0]),
+    ]
+    _produce(partition_id, specs).join_and_check()
+    refiller = FakeRefiller(partition_id, global_steps=1, sessions=2, rewards=[0.0, 1.0])
+    rb = _make_rb(
+        trainer_mode="separate_async",
+        refill_fn=refiller,
+        filter_groups_metric="acc",
+        max_filtered_prompts_per_step=1,
+    )
+    try:
+        batch, metrics = rb.sample(1, partition_id, 2)
+        assert "cap-a" not in _uids_of(batch.keys)
+        assert "cap-b" in _uids_of(batch.keys)
+        assert metrics[DAPO_FILTERED_REWARD_COUNTS_KEY] == {0.0: 1}
         assert metrics["validation/filter_groups/evicted_samples"] == 1
     finally:
         _clear_partition(partition_id)

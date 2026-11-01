@@ -50,6 +50,9 @@ class FilterGroupsConfig(BaseConfig):
         metric (Optional[str]): Metric to use for filtering. "reward" selects the canonical pre-KL reward from
             rm_scores; "acc", "score", "seq_reward", etc. select a reward_extra_info field.
         max_num_gen_batches (int): Non-positive values mean no upper limit.
+        max_filtered_prompts_per_step (Optional[int]): V1 limit on zero-variance prompt groups discarded per
+            global training step. None uses data.train_batch_size; zero means unlimited. After reaching
+            the limit, keep subsequent finished groups.
         max_inflight_gen_batches (int): Maximum Sync DAPO prompt batches concurrently pending or running,
             measured in ``data.train_batch_size`` units.
     """
@@ -57,6 +60,7 @@ class FilterGroupsConfig(BaseConfig):
     enable: bool = False
     metric: Optional[str] = None
     max_num_gen_batches: int = 0
+    max_filtered_prompts_per_step: Optional[int] = None
     max_inflight_gen_batches: int = 1
 
 
