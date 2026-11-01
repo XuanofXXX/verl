@@ -155,8 +155,8 @@ router_replay:
 
   # Whether to compute vLLM↔Megatron routing drift metrics. With mode=disabled
   # this is observe-only and does not change Megatron's native routing.
-  # Emits routing_drift/* (aggregate), routing_drift/numeric/* (same-weight
-  # rollout↔Actor component) and routing_drift/policy/* (π_old↔π_new
+  # Emits routing_drift/* (aggregate), routing_drift_numeric/* (same-weight
+  # rollout↔Actor component) and routing_drift_policy/* (π_old↔π_new
   # component; requires old-logprob recompute, no bypass_mode).
   drift_metric: false
 

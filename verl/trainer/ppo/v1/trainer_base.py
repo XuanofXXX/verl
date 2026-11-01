@@ -81,6 +81,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.debug.metrics import calculate_debug_metrics
 from verl.utils.import_utils import load_extern_type
 from verl.utils.metric import reduce_metrics
+from verl.utils.metric.utils import ROUTER_METRIC_PREFIXES, numeric_router_metric_name
 from verl.utils.py_functional import list_of_dict_to_dict_of_list, rename_dict
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.skip import SkipManager
@@ -1722,9 +1723,9 @@ class PPOTrainer(ABC):
         router_reference_enabled = rspo_enabled or pinew_piold_drift_enabled or reweight_enabled
         # Route drift: this pass runs at rollout weights, so its native
         # top-k (``old_native_experts``) is the π_old baseline replayed by
-        # update passes for routing_drift/policy/*, and its own
+        # update passes for routing_drift_policy/*, and its own
         # routing_drift/* counters are the pure rollout↔Actor numerical
-        # component (surfaced as routing_drift/numeric/*).
+        # component (surfaced as routing_drift_numeric/*).
         drift_metric_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
             "drift_metric", False
         )
@@ -1801,11 +1802,9 @@ class PPOTrainer(ABC):
             old_log_prob_metrics.update(
                 reduce_metrics(
                     {
-                        key.replace("/", "/numeric/", 1): value
+                        numeric_router_metric_name(key): value
                         for key, value in worker_metrics.items()
-                        if key.startswith(
-                            ("router/", "routing_drift/", "mismatch_ratio_per_layer/", "overlap_ratio_per_layer/")
-                        )
+                        if key.startswith(ROUTER_METRIC_PREFIXES)
                     }
                 )
             )
@@ -1987,7 +1986,7 @@ class PPOTrainer(ABC):
         output = rename_dict(
             output["metrics"],
             "actor/",
-            skip_prefix=("router/", "routing_drift/gate_mass_regret"),
+            skip_prefix=ROUTER_METRIC_PREFIXES,
         )
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)

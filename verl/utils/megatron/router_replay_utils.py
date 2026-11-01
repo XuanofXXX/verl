@@ -1036,6 +1036,9 @@ def format_drift_metrics(stats: dict, prefix: str = "routing_drift") -> dict[str
     wrapped in single-element lists to match the format of other
     per-micro-batch metrics (which are always lists).
     """
+    component = prefix.removeprefix("routing_drift").strip("/_")
+    layer_prefix = f"{component}_" if component else ""
+    prefix = prefix.replace("/", "_")
     total = float(stats["total"])
     topk = float(stats["topk"])
     mismatch = float(stats["mismatch_tokens"])
@@ -1060,24 +1063,24 @@ def format_drift_metrics(stats: dict, prefix: str = "routing_drift") -> dict[str
             result[f"{prefix}/first_mismatch_layer_mode"] = [float(mode_layer)]
             result[f"{prefix}/first_mismatch_layer_mode_ratio"] = [mode_count / first_mismatch_tokens]
             for layer_idx, count in layer_counts.items():
-                result[f"{prefix}_first_mismatch_layer/layer_{layer_idx:02d}_ratio"] = [count / first_mismatch_tokens]
+                result[f"{layer_prefix}first_mismatch_layer/layer_{layer_idx:02d}_ratio"] = [
+                    count / first_mismatch_tokens
+                ]
     # Per-layer severity: how hard each MoE layer's routing drifted on its
     # own, independent of where a token's *first* mismatch occurred. Only
     # layers that saw tokens this batch are reported.
-    component = prefix.removeprefix("routing_drift").strip("/")
-    layer_suffix = f"/{component}" if component else ""
     for layer_idx, layer_stats in stats.get("per_layer", {}).items():
         layer_total = float(layer_stats["total"])
         if layer_total <= 0:
             continue
         layer_mismatch = float(layer_stats["mismatch_tokens"])
-        result[f"mismatch_ratio_per_layer{layer_suffix}/layer_{layer_idx:02d}"] = [layer_mismatch / layer_total]
+        result[f"{layer_prefix}mismatch_ratio_per_layer/layer_{layer_idx:02d}"] = [layer_mismatch / layer_total]
         if topk:
-            result[f"overlap_ratio_per_layer{layer_suffix}/layer_{layer_idx:02d}"] = [
+            result[f"{layer_prefix}overlap_ratio_per_layer/layer_{layer_idx:02d}"] = [
                 float(layer_stats["overlap_sum"]) / (layer_total * topk)
             ]
         if layer_mismatch:
-            result[f"topk_regret_mean_per_layer{layer_suffix}/layer_{layer_idx:02d}"] = [
+            result[f"{layer_prefix}topk_regret_mean_per_layer/layer_{layer_idx:02d}"] = [
                 float(layer_stats["topk_regret_sum"]) / layer_mismatch
             ]
     return result

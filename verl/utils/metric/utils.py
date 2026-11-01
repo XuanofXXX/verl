@@ -161,3 +161,28 @@ class Metric:
 
     def init_list(self) -> "Metric":
         return Metric(aggregation=self.aggregation)
+
+
+# Router diagnostics keep a single group/metric separator in tracking backends.
+ROUTER_METRIC_PREFIXES = (
+    "router/",
+    "router_layer_",
+    "routing_drift/",
+    "routing_drift_",
+    "first_mismatch_layer/",
+    "gate_mass_regret_per_layer/",
+    "mismatch_ratio_per_layer/",
+    "overlap_ratio_per_layer/",
+    "topk_regret_mean_per_layer/",
+    "policy_first_mismatch_layer/",
+    "policy_mismatch_ratio_per_layer/",
+    "policy_overlap_ratio_per_layer/",
+    "policy_topk_regret_mean_per_layer/",
+)
+
+
+def numeric_router_metric_name(key: str) -> str:
+    """Give same-weight diagnostics their own two-level tracking groups."""
+    group, metric = key.split("/", 1)
+    group = "routing_drift_numeric" if group == "routing_drift" else f"numeric_{group}"
+    return f"{group}/{metric}"

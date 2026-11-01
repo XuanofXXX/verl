@@ -137,10 +137,10 @@ def format_router_metrics(state):
         total, finite, std_sum, mass_count, mass_sum, mismatch_count, mismatch_sum = row[:_NUM_MOMENTS].tolist()
         if not total:
             continue
-        router_prefix = "router" if index == 0 else f"router/layer_{index - 1:02d}"
+        router_prefix = "router" if index == 0 else f"router_layer_{index - 1:02d}"
         drift_prefix = "routing_drift/gate_mass_regret"
         if index:
-            drift_prefix = f"routing_drift/gate_mass_regret_per_layer/layer_{index - 1:02d}"
+            drift_prefix = f"gate_mass_regret_per_layer/layer_{index - 1:02d}"
         metrics[f"{router_prefix}/nonfinite_logits_ratio"] = [1 - finite / total]
         if finite:
             metrics[f"{router_prefix}/logits_std_mean"] = [std_sum / finite]

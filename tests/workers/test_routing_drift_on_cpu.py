@@ -243,8 +243,11 @@ class TestGlobalAggregation:
         ratios = _ratios(stats)
         assert "routing_drift/first_mismatch_layer" not in ratios
         # Per-layer counts are emitted as a first-mismatch distribution.
-        assert ratios["routing_drift_first_mismatch_layer/layer_03_ratio"] == pytest.approx(0.5)
-        assert ratios["routing_drift_first_mismatch_layer/layer_07_ratio"] == pytest.approx(0.5)
+        policy = format_drift_metrics(stats, prefix="routing_drift/policy")
+        assert policy["policy_first_mismatch_layer/layer_03_ratio"] == [0.5]
+        assert all(key.count("/") == 1 for key in policy)
+        assert ratios["first_mismatch_layer/layer_03_ratio"] == pytest.approx(0.5)
+        assert ratios["first_mismatch_layer/layer_07_ratio"] == pytest.approx(0.5)
         # Ties break toward the first layer seen; assert mode belongs to the set.
         assert ratios["routing_drift/first_mismatch_layer_mode"] in (3.0, 7.0)
         assert ratios["routing_drift/first_mismatch_layer_mode_ratio"] == pytest.approx(0.5)
@@ -279,8 +282,9 @@ class TestGlobalAggregation:
         assert ratios["overlap_ratio_per_layer/layer_03"] == pytest.approx(1.0)
         assert ratios["overlap_ratio_per_layer/layer_07"] == pytest.approx(0.0)
         policy_metrics = format_drift_metrics(stats, prefix="routing_drift/policy")
-        assert policy_metrics["mismatch_ratio_per_layer/policy/layer_07"] == [1.0]
-        assert policy_metrics["overlap_ratio_per_layer/policy/layer_03"] == [1.0]
+        assert policy_metrics["policy_mismatch_ratio_per_layer/layer_07"] == [1.0]
+        assert policy_metrics["policy_overlap_ratio_per_layer/layer_03"] == [1.0]
+        assert all(key.count("/") == 1 for key in policy_metrics)
         assert "routing_drift/layer_7_mismatch_ratio" not in ratios
 
 
@@ -399,7 +403,7 @@ def test_router_logit_metrics_follow_replay_mask_and_skip_recomputation(score_fu
     metrics = format_router_metrics(state)
     assert router._drift.total == 2  # masked and sentinel rows do not enter any new metric
     assert metrics["router/margin_p50"][0] == pytest.approx(2, rel=0.023)
-    assert metrics["router/layer_00/margin_p50"] == metrics["router/margin_p50"]
+    assert metrics["router_layer_00/margin_p50"] == metrics["router/margin_p50"]
     scores = logits[-1].softmax(-1) if score_function == "softmax" else logits[-1].sigmoid()
     regret = 1 - scores[[1, 2]].sum() / scores[[0, 1]].sum()
     assert metrics["routing_drift/gate_mass_regret_mean"][0] == pytest.approx(regret.item() / 2, abs=1e-7)
@@ -464,7 +468,7 @@ class TestFormatDriftMetrics:
     """Tests for the ratio computation in format_drift_metrics."""
 
     def test_prefix_parameter(self):
-        """The policy component is emitted under routing_drift/policy/*."""
+        """The policy component is emitted under routing_drift_policy/*."""
         stats = {
             "total": 10,
             "exact_match": 5,
@@ -479,15 +483,15 @@ class TestFormatDriftMetrics:
         }
         metrics = format_drift_metrics(stats, prefix="routing_drift/policy")
         assert set(metrics) == {
-            "routing_drift/policy/exact_match_acc",
-            "routing_drift/policy/overlap_ratio",
-            "routing_drift/policy/topk_regret",
-            "routing_drift/policy/topk_regret_mean",
-            "routing_drift/policy/topk_regret_std",
-            "routing_drift/policy/topk_regret_absmax",
-            "routing_drift/policy/topk_regret_max",
+            "routing_drift_policy/exact_match_acc",
+            "routing_drift_policy/overlap_ratio",
+            "routing_drift_policy/topk_regret",
+            "routing_drift_policy/topk_regret_mean",
+            "routing_drift_policy/topk_regret_std",
+            "routing_drift_policy/topk_regret_absmax",
+            "routing_drift_policy/topk_regret_max",
         }
-        assert metrics["routing_drift/policy/exact_match_acc"] == [0.5]
+        assert metrics["routing_drift_policy/exact_match_acc"] == [0.5]
 
     def test_perfect_agreement(self):
         """All exact matches have no TopK-Regret metric."""

@@ -92,9 +92,9 @@ class EngineRouterReplayConfig(BaseConfig):
         drift_metric (bool): When True, compute vLLM↔Megatron route drift
             stats. With ``mode='disabled'`` this is observe-only: Megatron
             keeps native routes while comparing them with rollout routes.
-            Logs ``routing_drift/*`` (aggregate), ``routing_drift/numeric/*``
+            Logs ``routing_drift/*`` (aggregate), ``routing_drift_numeric/*``
             (rollout↔Actor at identical weights, from the old-logprob pass)
-            and ``routing_drift/policy/*`` (π_old↔π_new native routing, R3/
+            and ``routing_drift_policy/*`` (π_old↔π_new native routing, R3/
             observe mode with old-logprob recompute only).
         rspo_enabled (bool): Enable Router-Shift Policy Optimization. RSPO
             caches old-policy probabilities on Megatron-old native experts,

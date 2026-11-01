@@ -65,6 +65,7 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.debug import marked_timer
 from verl.utils.import_utils import deprecated, load_class_from_fqn
 from verl.utils.metric import reduce_metrics
+from verl.utils.metric.utils import ROUTER_METRIC_PREFIXES, numeric_router_metric_name
 from verl.utils.py_functional import rename_dict
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
 from verl.utils.skip.skip_manager import SkipManager
@@ -1309,7 +1310,7 @@ class RayPPOTrainer:
         old_router_probs = tu.get(output, "old_router_probs")
         routing_system_delta = tu.get(output, "routing_system_delta")
         # Megatron-native top-k under π_old; replayed in update passes as the
-        # baseline for the routing_drift/policy/* metric.
+        # baseline for the routing_drift_policy/* metric.
         old_native_experts = tu.get(output, "old_native_experts")
         sum_pi_squared = tu.get(output, "sum_pi_squared") if calculate_sum_pi_squared else None
 
@@ -1320,11 +1321,9 @@ class RayPPOTrainer:
         # component (no policy drift). Reduce to scalars like other metrics.
         numeric_drift_metrics = reduce_metrics(
             {
-                key.replace("/", "/numeric/", 1): value
+                numeric_router_metric_name(key): value
                 for key, value in metrics_out.items()
-                if key.startswith(
-                    ("router/", "routing_drift/", "mismatch_ratio_per_layer/", "overlap_ratio_per_layer/")
-                )
+                if key.startswith(ROUTER_METRIC_PREFIXES)
             }
         )
         # step 4. No padding to padding
@@ -1393,11 +1392,11 @@ class RayPPOTrainer:
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
         # Routing drift and per-layer groups stay unprefixed to match the numeric component
-        # logged by the old-logprob pass (routing_drift/numeric/*).
+        # logged by the old-logprob pass (routing_drift_numeric/*).
         actor_output = rename_dict(
             actor_output,
             "actor/",
-            skip_prefix=("router/", "routing_drift/", "mismatch_ratio_per_layer/", "overlap_ratio_per_layer/"),
+            skip_prefix=ROUTER_METRIC_PREFIXES,
         )
         # modify key name
         actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")

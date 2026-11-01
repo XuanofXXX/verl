@@ -87,8 +87,8 @@ def test_histograms_merge_tokens_instead_of_averaging_quantiles():
     assert metrics["router/margin_p1"] == pytest.approx(1, rel=0.023)
     assert metrics["router/margin_p5"] == pytest.approx(100, rel=0.023)
     assert metrics["router/margin_p50"] == pytest.approx(100, rel=0.023)
-    assert metrics["router/layer_00/margin_p50"] == pytest.approx(1, rel=0.023)
-    assert metrics["router/layer_01/margin_p50"] == pytest.approx(100, rel=0.023)
+    assert metrics["router_layer_00/margin_p50"] == pytest.approx(1, rel=0.023)
+    assert metrics["router_layer_01/margin_p50"] == pytest.approx(100, rel=0.023)
 
     sequential = RouterMetricsAccumulator()
     for logits in (torch.tensor([[3.0, 2.0, 1.0, 0.0]]), torch.tensor([[300.0, 200.0, 100.0, 0.0]]).expand(99, -1)):

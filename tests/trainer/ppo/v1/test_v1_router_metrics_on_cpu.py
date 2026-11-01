@@ -23,7 +23,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from verl.utils.metric.utils import reduce_metrics
+from verl.utils.metric.utils import ROUTER_METRIC_PREFIXES, numeric_router_metric_name, reduce_metrics
 from verl.utils.py_functional import list_of_dict_to_dict_of_list, rename_dict
 
 
@@ -48,7 +48,13 @@ def _method(name, namespace):
         if isinstance(node, ast.ClassDef) and node.name == "PPOTrainer"
     )
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name)
-    namespace.update(KVBatchMeta=object, TensorDict=object, reduce_metrics=reduce_metrics)
+    namespace.update(
+        ROUTER_METRIC_PREFIXES=ROUTER_METRIC_PREFIXES,
+        numeric_router_metric_name=numeric_router_metric_name,
+        KVBatchMeta=object,
+        TensorDict=object,
+        reduce_metrics=reduce_metrics,
+    )
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[name]
 
@@ -80,10 +86,12 @@ def _config():
 def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_list):
     worker_metrics = {
         "router/margin_p1": [0.25],
-        "router/layer_00/margin_rel_p50": [0.5],
+        "router_layer_00/margin_rel_p50": [0.5],
         "routing_drift/gate_mass_regret_mean": [0.2],
-        "routing_drift/gate_mass_regret_per_layer/layer_00_mean": [0.3],
+        "gate_mass_regret_per_layer/layer_00_mean": [0.3],
         "routing_drift/exact_match_acc": [0.75],
+        "first_mismatch_layer/layer_00_ratio": [0.5],
+        "topk_regret_mean_per_layer/layer_00": [0.4],
         "mfu": [999],
     }
     batch = _Batch(keys=["a", "b"], partition_id="train", extra_info={})
@@ -116,11 +124,14 @@ def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_
     )
     metrics = {}
     assert compute(trainer, batch, metrics) is batch
-    assert metrics["router/numeric/margin_p1"] == 0.25
-    assert metrics["router/numeric/layer_00/margin_rel_p50"] == 0.5
-    assert metrics["routing_drift/numeric/gate_mass_regret_mean"] == 0.2
-    assert metrics["routing_drift/numeric/gate_mass_regret_per_layer/layer_00_mean"] == 0.3
-    assert metrics["routing_drift/numeric/exact_match_acc"] == 0.75
+    assert metrics["numeric_router/margin_p1"] == 0.25
+    assert metrics["numeric_router_layer_00/margin_rel_p50"] == 0.5
+    assert metrics["routing_drift_numeric/gate_mass_regret_mean"] == 0.2
+    assert metrics["numeric_gate_mass_regret_per_layer/layer_00_mean"] == 0.3
+    assert metrics["routing_drift_numeric/exact_match_acc"] == 0.75
+    assert metrics["numeric_first_mismatch_layer/layer_00_ratio"] == 0.5
+    assert metrics["numeric_topk_regret_mean_per_layer/layer_00"] == 0.4
+    assert all(key.count("/") == 1 for key in metrics)
     assert "mfu" not in metrics
     assert "old_native_experts" in queue.kv_batch_get.call_args.kwargs["select_fields"]
     assert "old_native_experts" in queue.kv_batch_put.call_args.kwargs["fields"]
@@ -130,9 +141,11 @@ def test_v1_actor_update_keeps_requested_wandb_namespaces():
     batch = _Batch(extra_info={})
     worker_metrics = {
         "router/margin_p1": [[0.25]],
-        "router/layer_00/margin_rel_p50": [[0.5]],
+        "router_layer_00/margin_rel_p50": [[0.5]],
         "routing_drift/gate_mass_regret_mean": [[0.2]],
-        "routing_drift/gate_mass_regret_per_layer/layer_00_mean": [[0.3]],
+        "gate_mass_regret_per_layer/layer_00_mean": [[0.3]],
+        "policy_first_mismatch_layer/layer_00_ratio": [[0.5]],
+        "routing_drift_policy/exact_match_acc": [[0.8]],
         "pg_loss": [[0.1]],
         "mfu": [[0.4]],
     }
@@ -142,9 +155,12 @@ def test_v1_actor_update_keeps_requested_wandb_namespaces():
     metrics = {}
     assert update(trainer, batch, metrics) is batch
     assert metrics["router/margin_p1"] == 0.25
-    assert metrics["router/layer_00/margin_rel_p50"] == 0.5
+    assert metrics["router_layer_00/margin_rel_p50"] == 0.5
     assert metrics["routing_drift/gate_mass_regret_mean"] == 0.2
-    assert metrics["routing_drift/gate_mass_regret_per_layer/layer_00_mean"] == 0.3
+    assert metrics["gate_mass_regret_per_layer/layer_00_mean"] == 0.3
+    assert metrics["policy_first_mismatch_layer/layer_00_ratio"] == 0.5
+    assert metrics["routing_drift_policy/exact_match_acc"] == 0.8
+    assert all(key.count("/") == 1 for key in metrics if key != "perf/mfu/actor")
     assert metrics["actor/pg_loss"] == 0.1
     assert metrics["perf/mfu/actor"] == 0.4
     assert not any(key.startswith(("actor/router/", "actor/routing_drift/gate_mass_regret")) for key in metrics)
