@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # GRPO | text | Megatron training | NVIDIA GPUs
 # Router-replay example on Qwen3-30B-A3B (MoE). See README for R2 vs R3 modes.
+EXPERIMENT_OVERRIDES=("$@")
 export TZ='Asia/Shanghai'
 time_stamp=$(date +"%m%d_%H%M%S")
 SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
@@ -35,8 +36,8 @@ set -xeuo pipefail
 
 # export NVTE_DEBUG=1 
 # export NVTE_DEBUG_LEVEL=2
-export LD_LIBRARY_PATH=/usr/local/conda/lib:$LD_LIBRARY_PATH 
-export PYTHONPATH=/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl:$PYTHONPATH
+export LD_LIBRARY_PATH=/usr/local/conda/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export PYTHONPATH=/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl${PYTHONPATH:+:$PYTHONPATH}
 VENV=/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl/.venv/lib/python3.12/site-packages
 export LD_LIBRARY_PATH=$VENV/nvidia/cublas/lib:$VENV/nvidia/cudnn/lib:$VENV/nvidia/nccl/lib:$VENV/nvidia/nvjitlink/lib:$VENV/nvidia/cufft/lib:$VENV/nvidia/curand/lib:$VENV/nvidia/cusolver/lib:$VENV/nvidia/cusparse/lib:$VENV/nvidia/cusparselt/lib:$VENV/nvidia/cuda_runtime/lib:$VENV/nvidia/cuda_nvrtc/lib:$VENV/nvidia/cufile/lib:$VENV/nvidia/nvtx/lib:$LD_LIBRARY_PATH
 
@@ -167,7 +168,7 @@ log_prob_micro_batch_size_per_gpu=${LOG_PROB_MICRO_BATCH_SIZE_PER_GPU:-1} #4->2-
 
 max_prompt_length=${MAX_PROMPT_LENGTH:-$((1024 * 2))}
 max_response_length=${MAX_RESPONSE_LENGTH:-$((1024 * 4))}
-ppo_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * $ppo_micro_batch_size_per_gpu))
+ppo_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU:-$(((max_prompt_length + max_response_length) * ppo_micro_batch_size_per_gpu))}
 # ppo_max_token_len_per_gpu=${ppo_max_token_len_per_gpu:-$(((max_prompt_length + max_response_length) * 2))}
 
 ########################### Parallel config ###########################
@@ -177,6 +178,8 @@ lr_warmup_steps_ratio=${LR_WARMUP_STEPS_RATIO:-0.1}
 actor_pp=${ACTOR_PP:-1}
 actor_vpp=${ACTOR_VPP:-1}
 actor_tp=${ACTOR_TP:-1}
+actor_cp=${ACTOR_CP:-1}
+rollout_dp=${ROLLOUT_DP:-1}
 actor_ep=${ACTOR_EP:-8}
 actor_etp=${ACTOR_ETP:-1}
 rollout_tp=${ROLLOUT_TP:-8}
@@ -200,6 +203,27 @@ trainer_balance_batch=True
 ROUTING_REPLAY_MODE=${ROUTING_REPLAY_MODE:-R3}        # R2 | R3
 ENABLE_ROLLOUT_ROUTING_REPLAY=${ENABLE_ROLLOUT_ROUTING_REPLAY:-true}
 ENABLE_ROUTING_DRIFT_METRIC=${ENABLE_ROUTING_DRIFT_METRIC:-false}
+# MoE diagnostics: first optimizer update, then every N updates.
+# Independent module globs; [] disables a family. Only updates keep CPU snapshots.
+PARAMETER_METRICS_INTERVAL=${PARAMETER_METRICS_INTERVAL:-1}
+PARAMETER_METRICS_INCLUDE=${PARAMETER_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+GRADIENT_METRICS_INCLUDE=${GRADIENT_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+UPDATE_METRICS_INCLUDE=${UPDATE_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+HIDDEN_STATE_METRICS_INTERVAL=${HIDDEN_STATE_METRICS_INTERVAL:-${PARAMETER_METRICS_INTERVAL}}
+HIDDEN_STATE_METRICS_INCLUDE=${HIDDEN_STATE_METRICS_INCLUDE:-'["*.mlp"]'}
+ENABLE_RSPO=${ENABLE_RSPO:-false}
+RSPO_GAMMA_MIN=${RSPO_GAMMA_MIN:-0.8}
+# Explicit actor-only Hydra overrides; workers do not read these from YAML env resolvers.
+ROUTING_REWEIGHT_ENABLED=${ROUTING_REWEIGHT_ENABLED:-false}
+ROUTING_REWEIGHT_MODE=${ROUTING_REWEIGHT_MODE:-none}
+ROUTING_REWEIGHT_SYSTEM_ALPHA=${ROUTING_REWEIGHT_SYSTEM_ALPHA:-1.0}
+ROUTING_REWEIGHT_POLICY_BETA=${ROUTING_REWEIGHT_POLICY_BETA:-1.0}
+ROUTING_REWEIGHT_POLICY_ANCHOR=${ROUTING_REWEIGHT_POLICY_ANCHOR:-megatron_old}
+ROUTING_REWEIGHT_GAMMA_MIN=${ROUTING_REWEIGHT_GAMMA_MIN:-null}
+# Log-only π_new vs π_old router drift (Eq. 5-7 of arXiv:2510.23027), stability/router_drift_policy/* metrics.
+# Requires old-logprob recompute (no rollout_correction bypass_mode); compatible with RSPO.
+# Keep the previous environment variable as a fallback for external launchers.
+ENABLE_POLICY_ROUTER_DRIFT=${ENABLE_POLICY_ROUTER_DRIFT:-${ENABLE_PINEW_PIOLD_DRIFT:-false}}
 if [ -z "$ENABLE_ROLLOUT_ROUTING_REPLAY" ]; then
     if [ "$ROUTING_REPLAY_MODE" = "R3" ]; then
         ENABLE_ROLLOUT_ROUTING_REPLAY=True
@@ -304,10 +328,20 @@ project_name=${PROJECT_NAME:-MoE_RL}
 VERL_DIR=${VERL_DIR:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl"}
 RUNTIME_ENV=${RUNTIME_ENV:-"${VERL_DIR}/verl/trainer/runtime_env.yaml"}
 
-CONFIG_PATH=${VERL_DIR}/verl/trainer/config
+VERL_CONFIG_PATH=${VERL_CONFIG_PATH:-"${VERL_DIR}/verl/trainer/config"}
+VERL_CONFIG_NAME=${VERL_CONFIG_NAME:-ppo_megatron_trainer.yaml}
 RAY_DATA_HOME=${RAY_DATA_HOME:-"${HOME}/verl"}
 MODEL_PATH=${MODEL_PATH:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-hmart-peisongpa/banma_aigc/model/huggingface.co/Qwen/Qwen3-30B-A3B-Instruct-2507}
-DIST_CKPT_PATH=${DIST_CKPT_PATH:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/models/Qwen3-30B-A3B-Instruct-2507-mcore"}
+DIST_CKPT_PATH=${DIST_CKPT_PATH-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/models/Qwen3-30B-A3B-Instruct-2507-mcore"}
+# Explicitly empty path: load HF weights through Megatron Bridge.
+# Unset path: preserve the default Qwen3 MCore checkpoint for existing experiments.
+if [[ -n "$DIST_CKPT_PATH" ]]; then
+    USE_DIST_CHECKPOINTING=True
+    echo "Loading MCore checkpoint: $DIST_CKPT_PATH"
+else
+    USE_DIST_CHECKPOINTING=False
+    echo "Loading HF weights through Megatron Bridge: $MODEL_PATH"
+fi
 
 
 # export WANDB_MODE=offline
@@ -354,7 +388,8 @@ fi
 # ----- data -----
 DATA=(
     data.shuffle=True
-    data.enable_thinking=False
+    data.enable_thinking=${ENABLE_THINKING:-False}
+    +data.apply_chat_template_kwargs.enable_thinking=${ENABLE_THINKING:-False}
     data.trust_remote_code=${TRUST_REMOTE_CODE:-False}
 
     data.train_files="$TRAIN_DATA_PATH"
@@ -372,6 +407,8 @@ DATA=(
 # ----- algorithm -----
 ALGORITHM=(
     algorithm.adv_estimator=${adv_estimator}
+    algorithm.filter_groups.enable=${FILTER_GROUPS_ENABLE:-false}
+    algorithm.filter_groups.metric=${FILTER_GROUPS_METRIC:-acc}
     algorithm.kl_ctrl.kl_coef=${kl_coef}
     algorithm.use_kl_in_reward=${use_kl_in_reward}
     # algorithm.norm_adv_by_std_in_grpo=${norm_adv_by_std_in_grpo:-True}
@@ -433,22 +470,42 @@ ACTOR=(
 ACTOR_MEGATRON=(
     actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=${actor_pp}
     actor_rollout_ref.actor.megatron.tensor_model_parallel_size=${actor_tp}
+    actor_rollout_ref.actor.megatron.context_parallel_size=${actor_cp}
     actor_rollout_ref.actor.megatron.expert_model_parallel_size=${actor_ep}
     actor_rollout_ref.actor.megatron.expert_tensor_parallel_size=${actor_etp}
     actor_rollout_ref.actor.megatron.use_mbridge=True
     actor_rollout_ref.actor.megatron.router_replay.mode=${ROUTING_REPLAY_MODE}
     actor_rollout_ref.actor.megatron.router_replay.drift_metric=${ENABLE_ROUTING_DRIFT_METRIC}
-    actor_rollout_ref.actor.megatron.use_dist_checkpointing=True
+    actor_rollout_ref.actor.megatron.parameter_metrics_interval=${PARAMETER_METRICS_INTERVAL}
+    "actor_rollout_ref.actor.megatron.parameter_metrics_include=${PARAMETER_METRICS_INCLUDE}"
+    "actor_rollout_ref.actor.megatron.gradient_metrics_include=${GRADIENT_METRICS_INCLUDE}"
+    "actor_rollout_ref.actor.megatron.update_metrics_include=${UPDATE_METRICS_INCLUDE}"
+    actor_rollout_ref.actor.megatron.hidden_state_metrics_interval=${HIDDEN_STATE_METRICS_INTERVAL}
+    "actor_rollout_ref.actor.megatron.hidden_state_metrics_include=${HIDDEN_STATE_METRICS_INCLUDE}"
+    actor_rollout_ref.actor.megatron.router_replay.rspo_enabled=${ENABLE_RSPO}
+    actor_rollout_ref.actor.megatron.router_replay.rspo_gamma_min=${RSPO_GAMMA_MIN}
+    actor_rollout_ref.actor.megatron.router_replay.routing_reweight.enabled=${ROUTING_REWEIGHT_ENABLED}
+    actor_rollout_ref.actor.megatron.router_replay.routing_reweight.mode=${ROUTING_REWEIGHT_MODE}
+    actor_rollout_ref.actor.megatron.router_replay.routing_reweight.system_alpha=${ROUTING_REWEIGHT_SYSTEM_ALPHA}
+    actor_rollout_ref.actor.megatron.router_replay.routing_reweight.policy_beta=${ROUTING_REWEIGHT_POLICY_BETA}
+    actor_rollout_ref.actor.megatron.router_replay.routing_reweight.policy_anchor=${ROUTING_REWEIGHT_POLICY_ANCHOR}
+    actor_rollout_ref.actor.megatron.router_replay.routing_reweight.gamma_min=${ROUTING_REWEIGHT_GAMMA_MIN}
+    actor_rollout_ref.actor.megatron.router_replay.regret_is_enabled=${ENABLE_REGRET_IS:-false}
+    actor_rollout_ref.actor.megatron.router_replay.regret_is_lambda=${REGRET_IS_LAMBDA:-0.01}
+    actor_rollout_ref.actor.megatron.router_replay.regret_is_min_weight=${REGRET_IS_MIN_WEIGHT:-0.05}
+    actor_rollout_ref.actor.megatron.router_replay.token_dropout_enabled=${ENABLE_REPLAY_TOKEN_DROPOUT:-false}
+    actor_rollout_ref.actor.megatron.router_replay.token_dropout_max_layer_mismatch_ratio=${TOKEN_DROPOUT_MAX_LAYER_MISMATCH_RATIO:-0.0}
+    actor_rollout_ref.actor.megatron.router_replay.pinew_piold_drift_enabled=${ENABLE_POLICY_ROUTER_DRIFT}
+    actor_rollout_ref.actor.megatron.use_dist_checkpointing=${USE_DIST_CHECKPOINTING}
     actor_rollout_ref.actor.megatron.dist_checkpointing_path=${DIST_CKPT_PATH}
     actor_rollout_ref.actor.megatron.param_offload=${PARAM_OFFLOAD}
     actor_rollout_ref.actor.megatron.optimizer_offload=${OPTIMIZER_OFFLOAD}
-    actor_rollout_ref.actor.megatron.grad_offload=${GRAD_OFFLOAD}
 
     # +actor_rollout_ref.actor.megatron.override_transformer_config.moe_enable_deepep=True
     # +actor_rollout_ref.actor.megatron.override_transformer_config.moe_token_dispatcher_type=flex
     +actor_rollout_ref.actor.megatron.override_transformer_config.moe_router_dtype=fp32
     +actor_rollout_ref.actor.megatron.override_transformer_config.bias_activation_fusion=True
-    +actor_rollout_ref.actor.megatron.override_transformer_config.apply_rope_fusion=True
+    +actor_rollout_ref.actor.megatron.override_transformer_config.apply_rope_fusion=False
     +actor_rollout_ref.actor.megatron.override_transformer_config.gradient_accumulation_fusion=True
     +actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method=block
     +actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity=full
@@ -495,6 +552,7 @@ fi
 # ----- actor_rollout_ref.rollout -----
 ROLLOUT=(
     actor_rollout_ref.rollout.name=vllm
+    actor_rollout_ref.rollout.data_parallel_size=${rollout_dp}
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${log_prob_micro_batch_size_per_gpu}
     actor_rollout_ref.rollout.tensor_model_parallel_size=${rollout_tp}
     actor_rollout_ref.rollout.expert_parallel_size=${rollout_ep}
@@ -522,10 +580,11 @@ REF=(
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${ppo_max_token_len_per_gpu}
     actor_rollout_ref.ref.megatron.pipeline_model_parallel_size=${actor_pp}
     actor_rollout_ref.ref.megatron.tensor_model_parallel_size=${actor_tp}
+    actor_rollout_ref.ref.megatron.context_parallel_size=${actor_cp}
     actor_rollout_ref.ref.megatron.expert_model_parallel_size=${actor_ep}
     actor_rollout_ref.ref.megatron.expert_tensor_parallel_size=${actor_etp}
     actor_rollout_ref.ref.megatron.param_offload=${REF_PARAM_OFFLOAD}
-    actor_rollout_ref.ref.megatron.use_dist_checkpointing=True
+    actor_rollout_ref.ref.megatron.use_dist_checkpointing=${USE_DIST_CHECKPOINTING}
     actor_rollout_ref.ref.megatron.dist_checkpointing_path=${DIST_CKPT_PATH}
 )
 
@@ -564,6 +623,94 @@ EXTRA=(
     # main_ppo.py 运行时注入 TRANSFER_QUEUE_ENABLE 冲突（ConfigKeyError: not in struct）。
 )
 
+# ----- separate async resource allocation and weight synchronization -----
+if [[ "${TRAINER_MODE}" == "separate_async" ]]; then
+    ACTOR_NNODES=${ACTOR_NNODES:-1}
+    ROLLOUT_NNODES=${ROLLOUT_NNODES:-1}
+    if (( ppo_mini_batch_size <= 0 || train_batch_size < ppo_mini_batch_size || train_batch_size % ppo_mini_batch_size != 0 )); then
+        echo "TRAIN_BATCH_SIZE must be a positive multiple of PPO_MINI_BATCH_SIZE" >&2
+        exit 1
+    fi
+    PARAMETER_SYNC_STEP=${PARAMETER_SYNC_STEP:-$((train_batch_size / ppo_mini_batch_size))}
+    echo "separate_async: actor=${ACTOR_NNODES}x8 rollout=${ROLLOUT_NNODES}x8 batch=${train_batch_size}x${rollout_n} sync_step=${PARAMETER_SYNC_STEP}"
+    EXTRA+=(
+        "trainer.use_v1=true"
+        "trainer.nnodes=${ACTOR_NNODES}"
+        "trainer.n_gpus_per_node=8"
+        "actor_rollout_ref.hybrid_engine=false"
+        "actor_rollout_ref.rollout.nnodes=${ROLLOUT_NNODES}"
+        "actor_rollout_ref.rollout.n_gpus_per_node=8"
+        "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl"
+        "actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=${UPDATE_WEIGHTS_BUCKET_MEGABYTES:-512}"
+        "actor_rollout_ref.rollout.standalone_gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL}"
+        "trainer.v1.separate_async.hybrid_rollout.enable_switch=${HYBRID_ROLLOUT_ENABLE_SWITCH:-false}"
+        "trainer.v1.separate_async.parameter_sync_step=${PARAMETER_SYNC_STEP}"
+        "++actor_rollout_ref.actor.megatron.override_transformer_config.recompute_method=uniform"
+        "++actor_rollout_ref.actor.megatron.override_transformer_config.recompute_num_layers=1"
+        "+actor_rollout_ref.rollout.engine_kwargs.vllm.disable_custom_all_reduce=true"
+    )
+fi
+
+# ----- performance collection (opt-in per experiment) -----
+PROFILE_ENABLE=${PROFILE_ENABLE:-false}
+if [[ "${PROFILE_ENABLE}" == "true" ]]; then
+    PROFILE_STEPS=${PROFILE_STEPS:-'[5]'}
+    PROFILE_RANKS=${PROFILE_RANKS:-'[0]'}
+    PROFILE_ROLLOUT_RANKS=${PROFILE_ROLLOUT_RANKS:-'[0]'}
+    PROFILE_ALL_RANKS=${PROFILE_ALL_RANKS:-false}
+    PROFILE_CONTENTS=${PROFILE_CONTENTS:-'[cpu,cuda,memory]'}
+    PROFILE_GPU_INTERVAL_MS=${PROFILE_GPU_INTERVAL_MS:-500}
+    PROFILE_SAVE_PATH="${LOG_DIR}/profile"
+    if [[ ! "${PROFILE_GPU_INTERVAL_MS}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "PROFILE_GPU_INTERVAL_MS must be a positive integer" >&2
+        exit 1
+    fi
+    mkdir -p "${PROFILE_SAVE_PATH}/gpu"
+    EXTRA+=(
+        "global_profiler.tool=torch"
+        "global_profiler.steps=${PROFILE_STEPS}"
+        "global_profiler.save_path='${PROFILE_SAVE_PATH}'"
+        "global_profiler.relocate_results=true"
+        "actor_rollout_ref.actor.profiler.enable=true"
+        "actor_rollout_ref.actor.profiler.all_ranks=${PROFILE_ALL_RANKS}"
+        "actor_rollout_ref.actor.profiler.ranks=${PROFILE_RANKS}"
+        "actor_rollout_ref.actor.profiler.tool_config.torch.discrete=true"
+        "actor_rollout_ref.actor.profiler.tool_config.torch.contents=${PROFILE_CONTENTS}"
+        "actor_rollout_ref.rollout.profiler.enable=true"
+        "actor_rollout_ref.rollout.profiler.all_ranks=${PROFILE_ALL_RANKS}"
+        "actor_rollout_ref.rollout.profiler.ranks=${PROFILE_ROLLOUT_RANKS}"
+        "actor_rollout_ref.rollout.profiler.tool_config.torch.discrete=true"
+        "actor_rollout_ref.rollout.profiler.tool_config.torch.contents=${PROFILE_CONTENTS}"
+        "trainer.log_gpu_util=true"
+        "trainer.gpu_util_sample_interval=0.5"
+    )
+    # CSV records device memory (including vLLM's reserved KV cache), GPU util,
+    # memory-controller util and power. Align timestamps with the Torch traces
+    # to inspect each stage; async rollout overlaps training, so timing_s/gen
+    # measures data waiting rather than the full inference duration.
+    gpu_sample_file="${PROFILE_SAVE_PATH}/gpu/$(hostname)_$$.csv"
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        TZ=Asia/Shanghai nvidia-smi \
+            --query-gpu=timestamp,index,uuid,utilization.gpu,utilization.memory,memory.used,memory.total,power.draw \
+            --format=csv --loop-ms="${PROFILE_GPU_INTERVAL_MS}" \
+            > "${gpu_sample_file}" 2> "${gpu_sample_file%.csv}.err" &
+        gpu_sample_pid=$!
+        stop_gpu_sampler() {
+            kill "${gpu_sample_pid}" 2>/dev/null || true
+            wait "${gpu_sample_pid}" 2>/dev/null || true
+        }
+        trap stop_gpu_sampler EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+    else
+        echo "WARNING: nvidia-smi unavailable; per-node GPU CSV collection disabled" >&2
+    fi
+    echo "Performance collection: steps=${PROFILE_STEPS}, traces=${PROFILE_SAVE_PATH}, GPU CSV=${gpu_sample_file}"
+fi
+
+# Explicit experiment arguments take precedence over template defaults.
+EXTRA+=("${EXPERIMENT_OVERRIDES[@]}")
+
 TRAINER+=(
     trainer.val_before_train=${val_before_train}
 )
@@ -591,8 +738,8 @@ RAY_PROF=(
 build_train_args() {
     TRAIN_ARGS=(
         python3 -m verl.trainer.main_ppo
-        --config-path="${CONFIG_PATH}"
-        --config-name=ppo_megatron_trainer.yaml
+        --config-path="${VERL_CONFIG_PATH}"
+        --config-name="${VERL_CONFIG_NAME}"
         hydra.run.dir="${LOG_DIR}"
         "${DATA[@]}"
         "${ALGORITHM[@]}"

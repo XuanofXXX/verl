@@ -52,11 +52,51 @@ export VERL_DIR="$PWD"
 并用 `-1` 标记尚无路由的 token；缺失或不对齐的路由数据会报错。
 本实现展示 admissible actions，比较实验时应保持这一设置一致。
 
+## 训练脚本
+
+在完成上面的依赖安装、数据下载和预处理后，可以使用以下实验脚本。
+脚本通过 `VERL_DIR` 选择 checkout；训练节点须能访问模型、Parquet 和原始游戏路径。
+Qwen3.5 和 Ling3 脚本支持用 `MODEL_PATH` 覆盖本地模型目录，模型权重需事先准备。
+
+| 脚本（相对于 `scripts/hope/`） | 设置 |
+| --- | --- |
+| `alfworld/qwen35_grpo_alfworld.sh` | Qwen3.5，V1 separate_async，actor/rollout 各 1 节点 |
+| `alfworld/qwen35_grpo_alfworld_sync.sh` | Qwen3.5，同步训练 |
+| `alfworld/test_qwen35_grpo_alfworld.sh` | separate_async 性能采集，默认第 5 步 |
+| `alfworld/test_qwen35_grpo_alfworld_sync.sh` | 同步性能采集，默认第 5 步 |
+| `alfworld/ling3_grpo_alfworld.sh` | Ling3，V1 separate_async，每步限制过滤的 prompt 数 |
+| `alfworld/ling3_grpo_alfworld_R3.sh` | Ling3，上述配置启用 R3 |
+| `alfworld/ling3_grpo_alfworld_no_filter.sh` | Ling3，关闭组过滤 |
+| `routing_regret/qwen3_30a3b_grpo_alfworld.sh` | Qwen3，关闭路由采集和 replay |
+| `routing_regret/qwen3_30a3b_grpo_alfworld_R3.sh` | Qwen3，开启路由采集及 R3 |
+
+所有脚本调用共享模板 `scripts/hope/qwen3_30a3b_template.sh`，并转发命令行中的
+Hydra override。Qwen3 使用模板的本地 MCore checkpoint 默认值；Qwen3.5 和 Ling3
+显式清空 `DIST_CKPT_PATH`，通过 Megatron Bridge 加载 HF 权重。
+
+```bash
+export VERL_DIR="$PWD"
+MODEL_PATH=/absolute/path/to/Ling-3.0-tiny \
+  bash scripts/hope/alfworld/ling3_grpo_alfworld.sh --check
+# 在已分配 GPU 的训练环境中执行；该命令会真正启动训练。
+MODEL_PATH=/absolute/path/to/Ling-3.0-tiny \
+  bash scripts/hope/alfworld/ling3_grpo_alfworld.sh trainer.total_training_steps=10
+```
+
+性能采集脚本默认开启 Torch profiler 和 GPU CSV 采样，使用 `PROFILE_ENABLE=false`
+关闭；结果保存在本次训练日志目录的 `profile/` 下。文件名中的 `test_` 表示性能实验，
+不是本地单元测试。平台提交器 `run.sh` 需在已有集群环境中另行配置。
+
+Ling3 的过滤上限由 `FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP` 设置，默认为
+`TRAIN_BATCH_SIZE`；达到上限后接收后续完成组，包括零方差组。设为 0 表示不限过滤数；
+`no_filter` 脚本则完全关闭组过滤。
+
 ## 本地验证
 
 ```bash
 uv pip install --python .venv/bin/python pytest pytest-asyncio
-.venv/bin/python -m pytest tests/experimental/agent_loop/test_alfworld_on_cpu.py -q
+.venv/bin/python -m pytest tests/experimental/agent_loop/test_alfworld_on_cpu.py \
+  tests/scripts/test_alfworld_launchers_on_cpu.py -q
 ```
 
 默认测试使用模拟模型服务和环境，覆盖多轮 mask、logprob/路由对齐、终端奖励、步数及
