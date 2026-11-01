@@ -27,12 +27,22 @@ checker 源码写入 ground truth；多轮工具也带相同 checker，但只获
 异常，不能当成模型错误答案。身份匹配只说明来源对应，不证明 checker 与原始测试兼容，
 也不证明 checker 判题逻辑正确；实际实验需使用经过确认的数据版本。
 
+## 数据兼容性检查
+
+按 [README_AUDIT.md](README_AUDIT.md) 检查 checker 与参考答案的兼容性、过滤不兼容
+用例，或对 ByteDance default 的生成器、validator 和参考程序做自检。
+历史运行记录见 [清洗记录](CLEANING_20261013.md) 和
+[default 自检记录](DEFAULT_SELFCHECK_20261013.md)；其中结果对应记录中的数据版本和运行条件。
+
 ## 入口
 
 | 文件 | 功能 |
 | --- | --- |
 | `prepare_data.py` | 数据分片检查、题号匹配、checker 元数据补充及 manifest |
 | `setup_testlib.py` | 单独下载固定版本头文件和许可证，训练时不自动下载 |
+| `audit_checkers.py` | checker 编译及参考答案自检 |
+| `filter_tests.py` | validator/checker 兼容性过滤、新数据集及 manifest |
+| `audit_default.py` | 原生 default 生成器、参考程序及 checker 自检 |
 | `checker.py` | 本地编译缓存、资源限制、通过/WA/PE 判定及故障处理 |
 
-具体参数、安装命令、API 示例和输出文件见上面的两份 README。
+具体参数、安装命令、API 示例和输出文件见上面的专题 README。
