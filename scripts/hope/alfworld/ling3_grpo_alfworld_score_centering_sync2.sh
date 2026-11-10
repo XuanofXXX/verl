@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Ling-3.0-tiny: V1 Megatron actor + standalone vLLM, ALFWorld GRPO.
-# Submit from scripts/hope: bash run.sh alfworld/ling3_grpo_alfworld_R3.sh
-# First validate the environment/checkpoint: bash alfworld/ling3_grpo_alfworld_R3.sh --check
+# Ling-3.0-tiny: V1 Megatron actor + standalone vLLM, ALFWorld GRPO score centering.
+# Submit from scripts/hope: bash run.sh alfworld/ling3_grpo_alfworld_score_centering.sh
+# First validate the environment/checkpoint: bash alfworld/ling3_grpo_alfworld_score_centering.sh --check
 set -euo pipefail
 
 
@@ -31,12 +31,12 @@ export TRUST_REMOTE_CODE=True
 
 
 ########## Exp name settings ##########
-export RUN_PREFIX=ling3_alfworld_grpo
-export WANDB_TAGS="ling3_tiny,alfworld,grpo_no_kl,separate_async"
+export RUN_PREFIX=ling3_alfworld_grpo_score_centering
+export WANDB_TAGS="ling3_tiny,alfworld,grpo_no_kl,sync,score_centering"
 
 
 ########## Metric observation ##########
-export ROUTING_REPLAY_MODE=R3
+export ROUTING_REPLAY_MODE=disabled
 export ENABLE_ROLLOUT_ROUTING_REPLAY=true
 export ENABLE_ROUTING_DRIFT_METRIC=true
 export ENABLE_POLICY_ROUTER_DRIFT=true
@@ -50,15 +50,13 @@ export HIDDEN_STATE_METRICS_INCLUDE=${HIDDEN_STATE_METRICS_INCLUDE:-'["*.mlp"]'}
 
 ########## Algorithm ##########
 export ADV_ESTIMATOR=grpo
-export POLICY_LOSS_MODE=vanilla
+export POLICY_LOSS_MODE=score_centering
 export USE_KL_IN_REWARD=false
 export USE_KL_LOSS=false
 export KL_COEF=0
 export KL_LOSS_COEF=0
 export ENABLE_REGRET_IS=false
 export ENABLE_RSPO=false
-export ROUTING_REWEIGHT_ENABLED=false
-export ENABLE_REPLAY_TOKEN_DROPOUT=false
 
 
 ########## Rollout ##########
@@ -69,28 +67,27 @@ export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
 export MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-16384}
 export TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
 export PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-8}
-export ROLLOUT_N=${ROLLOUT_N:-16}
+export ROLLOUT_N=${ROLLOUT_N:-32}
 export FILTER_GROUPS_ENABLE=true
-# Bound DAPO filtering per global step; keep subsequent finished groups once exhausted. 0 disables the cap.
-export FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP=${FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP:-${TRAIN_BATCH_SIZE}}
-export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.8}
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.6}
 
 
 ########## Training ##########
 export TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-500}
 export VAL_BEFORE_TRAIN=false
 export TEST_FREQ=${TEST_FREQ:-15}
-export TRAINER_MODE=separate_async
-export ACTOR_NNODES=1
-export ROLLOUT_NNODES=1
+# export TRAINER_MODE=separate_async
+# export ACTOR_NNODES=1
+# export ROLLOUT_NNODES=2
+export TRAINER_MODE=sync
 export ACTOR_TP=1
-export ACTOR_PP=1
-export ACTOR_CP=1
+export ACTOR_PP=2
+export ACTOR_CP=8
 export ACTOR_EP=8
 export ACTOR_ETP=1
 export ROLLOUT_TP=1
-export ROLLOUT_DP=1
-export ROLLOUT_EP=1
+export ROLLOUT_DP=8
+export ROLLOUT_EP=8
 export PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))}
 
 unset E2B_API_KEY
@@ -99,5 +96,11 @@ if (( PPO_MINI_BATCH_SIZE <= 0 || TRAIN_BATCH_SIZE < PPO_MINI_BATCH_SIZE || TRAI
     exit 1
 fi
 
+# Paper: https://arxiv.org/abs/2609.20807, Eq. (8), pure SC (no PPO/IS).
+# Keep baseline GRPO advantages; center the policy score using sampler top-k probabilities.
+# Unfused logits are needed to evaluate the trainer on the sampler's top-k tokens.
 bash qwen3_30a3b_template.sh \
-    "algorithm.filter_groups.max_filtered_prompts_per_step=${FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP}" "$@"
+    ++actor_rollout_ref.rollout.score_centering_topk=128 \
+    ++actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs=128 \
+    actor_rollout_ref.model.use_fused_kernels=false \
+    "$@"

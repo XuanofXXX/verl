@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Ling-3.0-tiny: V1 Megatron actor + standalone vLLM, math GRPO without KL.
+# Submit from scripts/hope: bash run.sh math/ling3_grpo.sh 2
+# First validate the environment/checkpoint: bash math/ling3_grpo.sh --check
+set -euo pipefail
+
+
+########## Environment & Model ##########
+export VERL_DIR=${VERL_DIR:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl}
+export MODEL_PATH=${MODEL_PATH:-"${VERL_DIR}/models/inclusionAI/Ling-3.0-tiny"}
+export PATH="${VERL_DIR}/.venv/bin:${PATH}"
+export PYTHONPATH="${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+export VERL_ISOLATE_TRITON_CACHE=1
+# Write vLLM throughput statistics directly to LOG_DIR/rollout.log.
+export VLLM_STATS_TO_FILE=1
+
+if [[ ${1:-} == --check ]]; then
+    exec "${VERL_DIR}/.venv/bin/python" -m verl.models.ling3.checkpoint --model "${MODEL_PATH}" --bridge
+fi
+cd "${VERL_DIR}/scripts/hope"
+
+
+########## Data Path & Config Path ##########
+export VERL_CONFIG_PATH="${VERL_DIR}/verl/trainer/config"
+export VERL_CONFIG_NAME=ppo_megatron_trainer.yaml
+export CUSTOM_REWARD_FUNCTION_PATH=""
+# Same Qwen-filtered math data as the reference experiment. Re-filter for Ling
+# before interpreting model-specific training comparisons.
+export TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"${VERL_DIR}/data/dapo_filter/dapo-17k_filtered_no8of8.parquet"}
+export TEST_DATA_PATH=${TEST_DATA_PATH-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/chenxinzhu/math_datasets/merged_test_dataset.parquet"}
+export MODEL_NAME=ling3_tiny
+export DIST_CKPT_PATH=""
+export TRUST_REMOTE_CODE=True
+
+
+########## Exp name settings ##########
+export RUN_PREFIX=ling3_math_grpo
+export WANDB_TAGS="ling3_tiny,dapo-17k_filtered_no8of8,grpo_no_kl,separate_async"
+
+
+########## Metric observation ##########
+export ROUTING_REPLAY_MODE=disabled
+export ENABLE_ROLLOUT_ROUTING_REPLAY=true
+export ENABLE_ROUTING_DRIFT_METRIC=true
+export ENABLE_POLICY_ROUTER_DRIFT=true
+# Independent module lists; [] disables one family. No attention metrics by default.
+export PARAMETER_METRICS_INTERVAL=1
+export PARAMETER_METRICS_INCLUDE=${PARAMETER_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+export GRADIENT_METRICS_INCLUDE=${GRADIENT_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+export UPDATE_METRICS_INCLUDE=${UPDATE_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+export HIDDEN_STATE_METRICS_INTERVAL=${HIDDEN_STATE_METRICS_INTERVAL:-${PARAMETER_METRICS_INTERVAL}}
+export HIDDEN_STATE_METRICS_INCLUDE=${HIDDEN_STATE_METRICS_INCLUDE:-'["*.mlp"]'}
+
+
+########## Algorithm ##########
+export ADV_ESTIMATOR=grpo
+export POLICY_LOSS_MODE=vanilla
+export USE_KL_IN_REWARD=false
+export USE_KL_LOSS=false
+export KL_COEF=0
+export KL_LOSS_COEF=0
+export ENABLE_REGRET_IS=false
+export ENABLE_RSPO=false
+
+
+########## Rollout ##########
+export ENABLE_THINKING=true
+export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-2048}
+export MAX_RESPONSE_LENGTH=$((1024 * 16))
+export TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-16}
+export PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-4}
+export ROLLOUT_N=${ROLLOUT_N:-8}
+export FILTER_GROUPS_ENABLE=true
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.8}
+
+
+########## Training ##########
+export TOTAL_TRAINING_STEPS=500
+export VAL_BEFORE_TRAIN=false
+export TEST_FREQ=15
+export TRAINER_MODE=separate_async
+export ACTOR_NNODES=1
+export ROLLOUT_NNODES=1
+export ACTOR_TP=1
+export ACTOR_PP=1
+export ACTOR_CP=1
+export ACTOR_EP=8
+export ACTOR_ETP=1
+export ROLLOUT_TP=1
+export ROLLOUT_DP=1
+export ROLLOUT_EP=1
+export PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-$((MAX_PROMPT_LENGTH + MAX_RESPONSE_LENGTH))}
+
+unset E2B_API_KEY
+if (( PPO_MINI_BATCH_SIZE <= 0 || TRAIN_BATCH_SIZE < PPO_MINI_BATCH_SIZE || TRAIN_BATCH_SIZE % PPO_MINI_BATCH_SIZE )); then
+    echo "TRAIN_BATCH_SIZE must be a positive multiple of PPO_MINI_BATCH_SIZE" >&2
+    exit 1
+fi
+
+bash qwen3_30a3b_template.sh "$@"

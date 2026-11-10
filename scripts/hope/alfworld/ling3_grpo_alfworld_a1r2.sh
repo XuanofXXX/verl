@@ -57,8 +57,6 @@ export KL_COEF=0
 export KL_LOSS_COEF=0
 export ENABLE_REGRET_IS=false
 export ENABLE_RSPO=false
-export ROUTING_REWEIGHT_ENABLED=false
-export ENABLE_REPLAY_TOKEN_DROPOUT=false
 
 
 ########## Rollout ##########
@@ -71,8 +69,6 @@ export TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
 export PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-8}
 export ROLLOUT_N=${ROLLOUT_N:-16}
 export FILTER_GROUPS_ENABLE=true
-# Bound DAPO filtering per global step; keep subsequent finished groups once exhausted. 0 disables the cap.
-export FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP=${FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP:-${TRAIN_BATCH_SIZE}}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.8}
 
 
@@ -82,10 +78,10 @@ export VAL_BEFORE_TRAIN=false
 export TEST_FREQ=${TEST_FREQ:-15}
 export TRAINER_MODE=separate_async
 export ACTOR_NNODES=1
-export ROLLOUT_NNODES=1
+export ROLLOUT_NNODES=2
 export ACTOR_TP=1
 export ACTOR_PP=1
-export ACTOR_CP=1
+export ACTOR_CP=8
 export ACTOR_EP=8
 export ACTOR_ETP=1
 export ROLLOUT_TP=1
@@ -99,5 +95,4 @@ if (( PPO_MINI_BATCH_SIZE <= 0 || TRAIN_BATCH_SIZE < PPO_MINI_BATCH_SIZE || TRAI
     exit 1
 fi
 
-bash qwen3_30a3b_template.sh \
-    "algorithm.filter_groups.max_filtered_prompts_per_step=${FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP}" "$@"
+bash qwen3_30a3b_template.sh "$@"

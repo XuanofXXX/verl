@@ -97,8 +97,10 @@ MULTI_NODE=0; [ "$NNODES" -gt 1 ] && MULTI_NODE=1
 echo "MULTI_NODE: $MULTI_NODE"
 export CUDA_DEVICE_MAX_CONNECTIONS=${CUDA_DEVICE_MAX_CONNECTIONS:-1}   # For megatron communication/computation overlapping
 
-export http_proxy=http://10.229.18.27:8412
-export https_proxy=http://10.229.18.27:8412
+export http_proxy=http://10.217.142.63:8080
+export HTTP_PROXY=http://10.217.142.63:8080
+export https_proxy=http://10.217.142.63:8080
+export HTTPS_PROXY=http://10.217.142.63:8080
 export no_proxy="127.0.0.1,localhost,::1,${head_hostname:-localhost}"
 export NO_PROXY="$no_proxy"
 
@@ -156,7 +158,7 @@ else
     test_freq=-1
 fi
 echo "validation_enabled=${validation_enabled}; VAL_FILES=${VAL_FILES}; val_before_train=${val_before_train}; test_freq=${test_freq}"
-
+SAVE_FREQ=${SAVE_FREQ:-15}
 
 # TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/chenxinzhu/verl_megatron_fullyAsync/data_unify/rl_think_train_12k.parquet"}
 # TEST_DATA_PATH=${TEST_DATA_PATH:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/chenxinzhu/verl_megatron_fullyAsync/data_unify/rl_think_test_1k.parquet"}
@@ -249,13 +251,13 @@ fi
 ###################################### Training Settings ######################################
 TRAINER_MODE=${TRAINER_MODE:-sync}
 
-
-
 adv_estimator=${ADV_ESTIMATOR:-grpo}
 # DAPO: 默认按 acc 过滤组内得分完全相同的 prompt（含全对/全错），并补采样。
 # 关闭：FILTER_GROUPS_ENABLE=false；奖励函数需返回 acc，或改用 FILTER_GROUPS_METRIC=reward。
 filter_groups_enable=${FILTER_GROUPS_ENABLE:-true}
 filter_groups_metric=${FILTER_GROUPS_METRIC:-acc}
+# Bound DAPO filtering per global step; keep subsequent finished groups once exhausted. 0 disables the cap.
+filter_groups_max_filtered_prompts_per_step=${FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP:-${train_batch_size}}
 policy_loss_mode=${POLICY_LOSS_MODE:-"vanilla"}
 loss_agg_mode=${LOSS_AGG_MODE:-"token-mean"}
 
@@ -352,10 +354,7 @@ project_name=${PROJECT_NAME:-${WANDB_PROJECT:-MoE_RL}}
 export SWANLAB_PROJ_NAME="${SWANLAB_PROJ_NAME-${project_name}}"
 export SWANLAB_EXP_NAME="${SWANLAB_EXP_NAME-${WANDB_RUN_NAME}}"
 export SWANLAB_TAGS="${SWANLAB_TAGS-${WANDB_TAGS-}}"
-export SWANLAB_GROUP="${SWANLAB_GROUP-${WANDB_RUN_GROUP-}}"
-export SWANLAB_JOB_TYPE="${SWANLAB_JOB_TYPE-${WANDB_JOB_TYPE-}}"
-export SWANLAB_DESCRIPTION="${SWANLAB_DESCRIPTION-${WANDB_NOTES-}}"
-export SWANLAB_WORKSPACE="${SWANLAB_WORKSPACE-${WANDB_ENTITY-}}"
+
 
 VERL_DIR=${VERL_DIR:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl"}
 RUNTIME_ENV=${RUNTIME_ENV:-"${VERL_DIR}/verl/trainer/runtime_env.yaml"}
@@ -375,9 +374,6 @@ else
     USE_DIST_CHECKPOINTING=False
     echo "Loading HF weights through Megatron Bridge: $MODEL_PATH"
 fi
-
-
-# export WANDB_MODE=offline
 
 LOG_DIR=${VERL_OUTPUT_DIR}/${exp_name}
 CKPTS_DIR=${LOG_DIR}/checkpoint
@@ -450,6 +446,7 @@ ALGORITHM=(
     algorithm.adv_estimator=${adv_estimator}
     algorithm.filter_groups.enable=${filter_groups_enable}
     algorithm.filter_groups.metric=${filter_groups_metric}
+    algorithm.filter_groups.max_filtered_prompts_per_step=${filter_groups_max_filtered_prompts_per_step}
     algorithm.kl_ctrl.kl_coef=${kl_coef}
     algorithm.use_kl_in_reward=${use_kl_in_reward}
     # algorithm.norm_adv_by_std_in_grpo=${norm_adv_by_std_in_grpo:-True}
@@ -649,7 +646,7 @@ TRAINER=(
     trainer.experiment_name="${exp_name}"
     trainer.n_gpus_per_node=8
     trainer.nnodes="${NNODES}"
-    trainer.save_freq=60
+    trainer.save_freq="${SAVE_FREQ}"
     trainer.test_freq=${test_freq}
     trainer.default_local_dir="${CKPTS_DIR}"
     +trainer.rollout_data_dir="${ROLLOUT_DATA_DIR}"
@@ -673,6 +670,11 @@ EXTRA=(
     # 不再用 ++ray_kwargs.ray_init.runtime_env.env_vars.* —— 那会在 hydra struct 模式下与
     # main_ppo.py 运行时注入 TRANSFER_QUEUE_ENABLE 冲突（ConfigKeyError: not in struct）。
 )
+
+# TMax trial logs use the actual run directory selected above.
+if [[ -n "${TMAX_AGENT_CONFIG:-}" ]]; then
+    EXTRA+=("tmax.sandbox.log_dir='${LOG_DIR}/trials'")
+fi
 
 # Optional per-experiment vLLM throughput log.
 if [[ "${VLLM_STATS_TO_FILE:-1}" == "1" ]]; then

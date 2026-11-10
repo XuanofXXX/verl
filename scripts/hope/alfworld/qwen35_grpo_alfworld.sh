@@ -5,6 +5,20 @@ set -euo pipefail
 ########## Environment & Model ##########
 # Hope may stage this file outside the checkout.
 export VERL_DIR=${VERL_DIR:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl}
+export PATH="${VERL_DIR}/.venv/bin:${PATH}"
+export PYTHONPATH="${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+export VERL_ISOLATE_TRITON_CACHE=1
+
+# Try node-local compilation caches and log whether Python keeps these paths.
+QWEN35_RUNTIME_CACHE_ROOT=$(mktemp -d "/tmp/verl-qwen35-cache-${UID}-XXXXXXXX")
+export TRITON_CACHE_DIR="${QWEN35_RUNTIME_CACHE_ROOT}/triton"
+export TORCHINDUCTOR_CACHE_DIR="${QWEN35_RUNTIME_CACHE_ROOT}/torchinductor"
+mkdir -p "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
+echo "[runtime-cache requested] TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
+echo "[runtime-cache requested] TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
+"${VERL_DIR}/.venv/bin/python" -c 'import os; print("[runtime-cache effective] TRITON_CACHE_DIR=" + os.environ.get("TRITON_CACHE_DIR", "")); print("[runtime-cache effective] TORCHINDUCTOR_CACHE_DIR=" + os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""))'
+unset QWEN35_RUNTIME_CACHE_ROOT
+
 
 cd "${VERL_DIR}/scripts/hope"
 
@@ -23,8 +37,8 @@ export DIST_CKPT_PATH=""
 
 
 ########## Exp name settings ##########
-export RUN_PREFIX=alf_grpo_separate
-export WANDB_TAGS="qwen35_35b_a3b,alfworld,grpo_no_kl,separate_async"
+export RUN_PREFIX=alf_grpo_sync
+export WANDB_TAGS="qwen35_35b_a3b,alfworld,grpo_no_kl,sync"
 
 
 ########## Metric observation ##########
@@ -33,15 +47,20 @@ export ROUTING_REPLAY_MODE=disabled
 export ENABLE_ROLLOUT_ROUTING_REPLAY=true
 export ENABLE_ROUTING_DRIFT_METRIC=true
 export ENABLE_POLICY_ROUTER_DRIFT=true
-
+export PARAMETER_METRICS_INTERVAL=1
+export PARAMETER_METRICS_INCLUDE=${PARAMETER_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+export GRADIENT_METRICS_INCLUDE=${GRADIENT_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+export UPDATE_METRICS_INCLUDE=${UPDATE_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
+export HIDDEN_STATE_METRICS_INTERVAL=${HIDDEN_STATE_METRICS_INTERVAL:-${PARAMETER_METRICS_INTERVAL}}
+export HIDDEN_STATE_METRICS_INCLUDE=${HIDDEN_STATE_METRICS_INCLUDE:-'["*.mlp"]'}
 
 ########## Algorithm ##########
 export ADV_ESTIMATOR=grpo
 export POLICY_LOSS_MODE=vanilla
-export USE_KL_LOSS=false
-export KL_LOSS_COEF=0
 export USE_KL_IN_REWARD=false
+export USE_KL_LOSS=false
 export KL_COEF=0
+export KL_LOSS_COEF=0
 export ENABLE_REGRET_IS=false
 export ENABLE_RSPO=false
 
@@ -54,7 +73,7 @@ export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
 export MAX_RESPONSE_LENGTH=$((1024 * 16))
 export TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
 export PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-8}
-export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.8}
+export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.6}
 export ROLLOUT_N=${ROLLOUT_N:-16}
 
 
@@ -63,11 +82,12 @@ export TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-500}
 export VAL_BEFORE_TRAIN=${VAL_BEFORE_TRAIN:-false}
 export TEST_FREQ=15
 
-export TRAINER_MODE=separate_async
-export ACTOR_NNODES=1
-export ROLLOUT_NNODES=1
+# export TRAINER_MODE=separate_async
+# export ACTOR_NNODES=2
+# export ROLLOUT_NNODES=1
+export TRAINER_MODE=sync
 export ACTOR_TP=1
-export ACTOR_PP=1
+export ACTOR_PP=2
 export ACTOR_CP=8
 export ACTOR_EP=8
 export ACTOR_ETP=1

@@ -78,6 +78,11 @@ def test_launchers_select_alfworld_and_forward_overrides(tmp_path, monkeypatch, 
     assert cfg.actor_rollout_ref.rollout.agent.default_agent_loop == "alfworld"
     assert cfg.actor_rollout_ref.rollout.multi_turn.enable
     assert cfg.trainer.total_training_steps == 2
+    if script.name == "ling3_grpo_alfworld_score_centering.sh":
+        assert cfg.actor_rollout_ref.rollout.score_centering_topk == 128
+        assert cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs == 128
+        assert not cfg.actor_rollout_ref.model.use_fused_kernels
+        assert cfg.algorithm.norm_adv_by_std_in_grpo  # Preserve baseline advantages.
 
 
 @pytest.mark.parametrize("mode", ["sync", "separate_async"])
