@@ -403,7 +403,7 @@ def test_router_logit_metrics_follow_replay_mask_and_skip_recomputation(score_fu
     metrics = format_router_metrics(state)
     assert router._drift.total == 2  # masked and sentinel rows do not enter any new metric
     assert metrics["router/margin_p50"][0] == pytest.approx(2, rel=0.023)
-    assert metrics["router_layer_00/margin_p50"] == metrics["router/margin_p50"]
+    assert metrics["router_margin_p50_per_layer/layer_00"] == metrics["router/margin_p50"]
     scores = logits[-1].softmax(-1) if score_function == "softmax" else logits[-1].sigmoid()
     regret = 1 - scores[[1, 2]].sum() / scores[[0, 1]].sum()
     assert metrics["routing_drift/gate_mass_regret_mean"][0] == pytest.approx(regret.item() / 2, abs=1e-7)

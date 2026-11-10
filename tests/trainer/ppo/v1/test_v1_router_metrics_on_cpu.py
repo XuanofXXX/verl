@@ -86,7 +86,7 @@ def _config():
 def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_list):
     worker_metrics = {
         "router/margin_p1": [0.25],
-        "router_layer_00/margin_rel_p50": [0.5],
+        "router_margin_rel_p50_per_layer/layer_00": [0.5],
         "routing_drift/gate_mass_regret_mean": [0.2],
         "gate_mass_regret_per_layer/layer_00_mean": [0.3],
         "routing_drift/exact_match_acc": [0.75],
@@ -125,7 +125,7 @@ def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_
     metrics = {}
     assert compute(trainer, batch, metrics) is batch
     assert metrics["numeric_router/margin_p1"] == 0.25
-    assert metrics["numeric_router_layer_00/margin_rel_p50"] == 0.5
+    assert metrics["numeric_router_margin_rel_p50_per_layer/layer_00"] == 0.5
     assert metrics["routing_drift_numeric/gate_mass_regret_mean"] == 0.2
     assert metrics["numeric_gate_mass_regret_per_layer/layer_00_mean"] == 0.3
     assert metrics["routing_drift_numeric/exact_match_acc"] == 0.75
@@ -141,7 +141,7 @@ def test_v1_actor_update_keeps_requested_wandb_namespaces():
     batch = _Batch(extra_info={})
     worker_metrics = {
         "router/margin_p1": [[0.25]],
-        "router_layer_00/margin_rel_p50": [[0.5]],
+        "router_margin_rel_p50_per_layer/layer_00": [[0.5]],
         "routing_drift/gate_mass_regret_mean": [[0.2]],
         "gate_mass_regret_per_layer/layer_00_mean": [[0.3]],
         "policy_first_mismatch_layer/layer_00_ratio": [[0.5]],
@@ -155,7 +155,7 @@ def test_v1_actor_update_keeps_requested_wandb_namespaces():
     metrics = {}
     assert update(trainer, batch, metrics) is batch
     assert metrics["router/margin_p1"] == 0.25
-    assert metrics["router_layer_00/margin_rel_p50"] == 0.5
+    assert metrics["router_margin_rel_p50_per_layer/layer_00"] == 0.5
     assert metrics["routing_drift/gate_mass_regret_mean"] == 0.2
     assert metrics["gate_mass_regret_per_layer/layer_00_mean"] == 0.3
     assert metrics["policy_first_mismatch_layer/layer_00_ratio"] == 0.5

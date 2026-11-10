@@ -166,7 +166,7 @@ class Metric:
 # Router diagnostics keep a single group/metric separator in tracking backends.
 ROUTER_METRIC_PREFIXES = (
     "router/",
-    "router_layer_",
+    "router_",
     "routing_drift/",
     "routing_drift_",
     "first_mismatch_layer/",

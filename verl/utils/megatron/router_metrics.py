@@ -137,17 +137,21 @@ def format_router_metrics(state):
         total, finite, std_sum, mass_count, mass_sum, mismatch_count, mismatch_sum = row[:_NUM_MOMENTS].tolist()
         if not total:
             continue
-        router_prefix = "router" if index == 0 else f"router_layer_{index - 1:02d}"
+        router_metrics = {}
         drift_prefix = "routing_drift/gate_mass_regret"
         if index:
             drift_prefix = f"gate_mass_regret_per_layer/layer_{index - 1:02d}"
-        metrics[f"{router_prefix}/nonfinite_logits_ratio"] = [1 - finite / total]
+        router_metrics["nonfinite_logits_ratio"] = [1 - finite / total]
         if finite:
-            metrics[f"{router_prefix}/logits_std_mean"] = [std_sum / finite]
+            router_metrics["logits_std_mean"] = [std_sum / finite]
         for idx, name in enumerate(("margin", "margin_rel")):
             start = _NUM_MOMENTS + idx * _NUM_BINS
             for percentile, value in _histogram_percentiles(row[start : start + _NUM_BINS]).items():
-                metrics[f"{router_prefix}/{name}_p{percentile}"] = [value]
+                router_metrics[f"{name}_p{percentile}"] = [value]
+        # Group each diagnostic across layers, including after the trainer adds numeric_.
+        for name, value in router_metrics.items():
+            key = f"router/{name}" if index == 0 else f"router_{name}_per_layer/layer_{index - 1:02d}"
+            metrics[key] = value
         if mass_count:
             metrics[f"{drift_prefix}_mean"] = [mass_sum / mass_count]
             metrics[f"{drift_prefix}_mismatch_mean"] = [mismatch_sum / mismatch_count if mismatch_count else 0.0]
