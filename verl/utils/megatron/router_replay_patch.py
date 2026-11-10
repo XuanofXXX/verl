@@ -1160,12 +1160,27 @@ def apply_router_replay_patch():
         MoEAlltoAllTokenDispatcher.preprocess = patched_preprocess
         MoEAlltoAllTokenDispatcher._preprocess_patched = True
 
-    # Current MCore already implements replay for learned routers. Keep that
-    # implementation and extend only DeepSeek-V4's hash router.
+    # Keep native routing (padding masks, aux loss and hash layers), but use
+    # verl's top-k path for its replay controllers. Native fused top-k returns
+    # before invoking replay; its unfused path also omits verl's probability
+    # capture and policy-drift observations.
     if hasattr(TopKRouter, "_hash_routing") and "input_ids" in inspect.signature(TopKRouter.routing).parameters:
         if hasattr(TopKRouter, "_router_replay_patched"):
             return
         from megatron.core.transformer.moe import router as router_module
+
+        original_topk = router_module.topk_routing_with_score_function
+        topk_signature = inspect.signature(original_topk)
+
+        @wraps(original_topk)
+        def topk_with_verl_replay(*args, **kwargs):
+            bound = topk_signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            if not isinstance(bound.arguments.get("router_replay"), RouterReplay):
+                return original_topk(*args, **kwargs)
+            if bound.arguments.pop("dense_output", False):
+                raise NotImplementedError("verl router replay requires the training router's sparse output")
+            return _patched_topk_routing_with_score_function(**bound.arguments)
 
         original_hash_routing = TopKRouter._hash_routing
 
@@ -1180,6 +1195,7 @@ def apply_router_replay_patch():
             return output
 
         router_module.RouterReplay = RouterReplay
+        router_module.topk_routing_with_score_function = topk_with_verl_replay
         TopKRouter._hash_routing = hash_routing_with_recording
         TopKRouter._router_replay_patched = True
         return
