@@ -1,0 +1,61 @@
+defaults:
+  - ppo_tmax
+  - _self_
+
+actor_rollout_ref:
+  rollout:
+    # Qwen3.5's native template emits XML function/parameter tags.
+    multi_turn:
+      format: qwen3_coder
+    agent:
+      agent_loop_config_path: ${oc.env:TMAX_AGENT_CONFIG}
+
+trainer:
+  use_v1: true
+
+# GAE enables the critic automatically; GRPO keeps it disabled. Resolve these
+# from the actor config so Ray workers do not need shell-only model variables.
+critic:
+  model:
+    path: ${actor_rollout_ref.model.path}
+    trust_remote_code: ${actor_rollout_ref.model.trust_remote_code}
+    use_remove_padding: true
+    use_fused_kernels: false
+
+  ppo_mini_batch_size: ${actor_rollout_ref.actor.ppo_mini_batch_size}
+  ppo_micro_batch_size_per_gpu: ${actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu}
+  use_dynamic_bsz: ${actor_rollout_ref.actor.use_dynamic_bsz}
+  ppo_max_token_len_per_gpu: ${actor_rollout_ref.actor.ppo_max_token_len_per_gpu}
+  forward_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
+  # V1 uses this budget for both critic inference and training.
+  ppo_infer_max_token_len_per_gpu: ${.ppo_max_token_len_per_gpu}
+
+  megatron:
+    # Colocated actor and critic engines share model-parallel process groups.
+    tensor_model_parallel_size: ${actor_rollout_ref.actor.megatron.tensor_model_parallel_size}
+    pipeline_model_parallel_size: ${actor_rollout_ref.actor.megatron.pipeline_model_parallel_size}
+    virtual_pipeline_model_parallel_size: ${actor_rollout_ref.actor.megatron.virtual_pipeline_model_parallel_size}
+    context_parallel_size: ${actor_rollout_ref.actor.megatron.context_parallel_size}
+    expert_model_parallel_size: ${actor_rollout_ref.actor.megatron.expert_model_parallel_size}
+    expert_tensor_parallel_size: ${actor_rollout_ref.actor.megatron.expert_tensor_parallel_size}
+    sequence_parallel: ${actor_rollout_ref.actor.megatron.sequence_parallel}
+    param_offload: true
+    optimizer_offload: true
+    use_mbridge: true
+    # Initialize a separate value model from HF, not an actor MCore checkpoint.
+    use_dist_checkpointing: false
+    dist_checkpointing_path: null
+    override_transformer_config:
+      recompute_granularity: full
+      recompute_method: block
+      recompute_num_layers: 32
+
+# Runtime overrides travel with the trainer config to both V1 and legacy workers.
+# The launch template supplies LOG_DIR explicitly.
+tmax:
+  sandbox:
+    log_dir: ???
+    command_timeout: 180
+    episode_timeout: 1200
+    verifier_timeout_override: 600
+    diagnostic_timeout: 30

@@ -1,0 +1,16 @@
+defaults:
+  - ppo_megatron_trainer
+  - _self_
+
+algorithm:
+  adv_estimator: grpo
+
+actor_rollout_ref:
+  rollout:
+    agent:
+      default_agent_loop: tmax
+      agent_loop_config_path: ${oc.env:VERL_DIR,.}/examples/tmax/agent_loop.yaml
+      # Two workers, four active environments each. rollout.n remains eight.
+      num_workers: 2
+    multi_turn:
+      enable: true

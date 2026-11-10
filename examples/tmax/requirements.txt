@@ -1,0 +1,2 @@
+# API revision inspected for this adapter (Harbor 0.24.0 development tree).
+harbor @ git+https://github.com/laude-institute/harbor.git@d5ac1be17f575852eaf4fffc4072fd18481c209b

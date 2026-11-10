@@ -1,0 +1,12 @@
+- name: tmax
+  _target_: examples.tmax.agent_loop.TMaxAgentLoop
+  max_turns: 32
+  max_concurrent: 4
+  sandbox:
+    # Shared absolute path: trial logs remain accessible from the submission node.
+    log_dir: /mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl/output/tmax_trials
+    command_timeout: 60
+    output_chars: 8192
+    setup_timeout: 900
+    verifier_timeout: 600
+    cleanup_timeout: 120

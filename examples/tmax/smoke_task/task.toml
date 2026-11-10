@@ -1,0 +1,9 @@
+version = "1.0"
+
+[environment]
+cpus = 1
+memory_mb = 512
+build_timeout_sec = 300
+
+[verifier]
+timeout_sec = 30
