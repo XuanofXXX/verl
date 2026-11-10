@@ -20,7 +20,17 @@ except ImportError:
     raise
 
 # Register local model extensions before the V1 engine resolves AutoBridge.
-from . import ling3_bridge  # noqa: F401, E402
+from importlib.util import find_spec  # noqa: E402
+
+try:
+    _has_native_kda = find_spec("megatron.core.ssm.gated_delta_net.kda") is not None
+except ModuleNotFoundError:
+    _has_native_kda = False
+
+if _has_native_kda:
+    from verl.models.ling3.upstream import bailing_moe3_bridge  # noqa: F401, E402
+else:
+    from . import ling3_bridge  # noqa: F401, E402
 
 # Megatron-Bridge >= v0.5.0 exposes these symbols in train_utils.
 # Megatron-Bridge <  v0.5.0 does not, so we fall back to local implementations.

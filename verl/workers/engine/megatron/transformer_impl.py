@@ -569,6 +569,15 @@ class MegatronEngine(BaseEngine):
         if not self.engine_config.use_fused_kernels:
             return
 
+        if self.model_config.hf_config.model_type == "bailing_hybrid" and getattr(
+            self.provider, "is_hybrid_model", False
+        ):
+            logger.warning_once(
+                "Ling3 uses the native HybridModel forward; disabling GPTModel-only fused kernels."
+            )
+            self.engine_config.use_fused_kernels = False
+            return
+
         if not self.engine_config.use_remove_padding or self.is_value_model or self.model_config.mtp.enable:
             logger.warning_once(
                 "Fused kernels require remove-padding and are not supported for value models or when MTP is enabled "
@@ -1787,7 +1796,12 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 )
             replay_mask = None
             if self.engine_config.router_replay.mode != "R2":
-                layers_topk_idx = align_r3_router_replay_data(layers_topk_idx, input_ids)
+                layers_topk_idx = align_r3_router_replay_data(
+                    layers_topk_idx,
+                    input_ids,
+                    hf_config=self.model_config.hf_config,
+                    tf_config=self.tf_config,
+                )
                 replay_mask = build_r3_replay_mask(input_ids, batch["response_mask"])
             set_router_replay_data(
                 layers_topk_idx,

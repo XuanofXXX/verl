@@ -398,18 +398,45 @@ def build_r3_replay_mask(input_ids: torch.Tensor, response_mask: torch.Tensor) -
     return torch.nested.nested_tensor_from_jagged(mask_values, offsets=input_ids.offsets())
 
 
-def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+def align_r3_router_replay_data(
+    layers_topk_idx: torch.Tensor, input_ids: torch.Tensor, *, hf_config=None, tf_config=None
+) -> torch.Tensor:
     """Align rollout routes with full training inputs one sequence at a time.
 
     Autoregressive rollout records the routes used to predict each generated
     token, so it has no route for the final generated token. The R3 replay mask
     leaves that final model row native; append one ignored placeholder per
     affected sequence so route and model tensors still have identical shapes.
+
+    Native Ling splits each HF layer into attention and MLP positions. Convert
+    its full logical-layer rollout routes to MoE-only order before replay's
+    physical-layer indexing. R2 already records MoE-only routes and must not
+    pass through this conversion.
     """
     if not layers_topk_idx.is_nested or not input_ids.is_nested:
         raise TypeError("R3 router replay requires jagged route targets and input_ids")
 
     route_parts = list(layers_topk_idx.unbind())
+    logical_moe_layers = None
+    if (
+        getattr(hf_config, "model_type", None) == "bailing_hybrid"
+        and tf_config is not None
+        and tf_config.num_layers != hf_config.num_hidden_layers
+    ):
+        logical_layers = hf_config.num_hidden_layers
+        pattern = getattr(tf_config, "hybrid_layer_pattern", None)
+        if (
+            tf_config.num_layers != 2 * logical_layers
+            or not isinstance(pattern, str)
+            or len(pattern) != tf_config.num_layers
+            or any(pattern[i] not in "K+" or pattern[i + 1] not in "-E" for i in range(0, len(pattern), 2))
+            or any(is_moe_layer(tf_config, i) != (symbol == "E") for i, symbol in enumerate(pattern))
+        ):
+            raise ValueError("Unsupported Ling HybridModel layer layout for R3 router replay")
+        logical_moe_layers = [i for i in range(logical_layers) if pattern[2 * i + 1] == "E"]
+        for routes in route_parts:
+            if routes.shape[1] != logical_layers:
+                raise ValueError(f"Ling R3 expects {logical_layers} logical rollout layers, got {routes.shape[1]}")
     input_lens = [int(length) for length in input_ids.offsets().diff().tolist()]
     if len(route_parts) != len(input_lens):
         raise RuntimeError(
@@ -418,6 +445,9 @@ def align_r3_router_replay_data(layers_topk_idx: torch.Tensor, input_ids: torch.
 
     aligned_parts = []
     for sample_id, (routes, input_len) in enumerate(zip(route_parts, input_lens, strict=True)):
+        if logical_moe_layers is not None:
+            indices = torch.tensor(logical_moe_layers, dtype=torch.long, device=routes.device)
+            routes = routes.index_select(1, indices)
         route_len = routes.shape[0]
         if route_len == input_len:
             aligned_parts.append(routes)

@@ -5,7 +5,19 @@ AutoBridge when `verl.models.mcore.bridge` is imported by the V1 engine.
 It targets the configuration and checkpoint layout of `inclusionAI/Ling-3.0-tiny`.
 It does not require AReaL's separate `mbridge` package or changes to site-packages.
 
-## Implementation
+## Native upstream backend (2026-11-06)
+
+With the optional pins in `requirements-ling3-native.txt`, AutoBridge selects
+the upstream HybridModel implementation adapted from Bridge PR #5603. See
+[`upstream/README.md`](upstream/README.md) for provenance, runtime pins, conversion
+details, and tests. The V1 engine uses packed unfused forward for this backend.
+Score-centering still requires TP=1, independently of model parallel support.
+
+The descriptions and 2026-10-30 validation below concern the legacy GPTModel
+backend, retained for environments without native MCore KDA. Its old MCore
+checkpoints are not interchangeable with native HybridModel checkpoints.
+
+## Legacy implementation
 
 - `attention.py`: three KDA layers followed by one gated MLA layer. KDA uses
   FLA's differentiable chunk and causal-convolution kernels, including for short

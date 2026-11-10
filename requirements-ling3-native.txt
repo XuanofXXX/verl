@@ -1,0 +1,5 @@
+# Optional native Ling3 runtime. Install with uv --no-config pip install --no-deps;
+# do not replace the existing Torch/TE/vLLM stack with a full uv sync.
+# This dev commit has native KDA + gated MLA; its package version is 0.19.0.
+megatron-core @ git+https://github.com/NVIDIA/Megatron-LM.git@4d197408bfd8513289cc69a9112f37798e6fdd4c
+megatron-bridge==0.6.2

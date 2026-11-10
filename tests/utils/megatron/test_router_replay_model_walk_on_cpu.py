@@ -306,3 +306,137 @@ def test_checkpoint_backward_suspends_observation():
         isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "run_function"
         for n in ast.walk(guarded)
     )
+
+
+@pytest.mark.parametrize("cp_size", [1, 8])
+@pytest.mark.parametrize("mode", ["R3", "R2"])
+@pytest.mark.parametrize("observe", [False, True])
+def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_config, cp_size, mode, observe):
+    """Execute V1's real forward_step up to dispatch, without GPU model execution.
+
+    Token collectives are identities here: CP values check that the layer fix is
+    independent of parallelism, not distributed numerical equivalence.
+    """
+    import ast
+    from pathlib import Path
+
+    monkeypatch.setattr(router_replay_utils, "TopKRouter", FakeTopKRouter)
+    pattern = "".join(("+" if (i + 1) % 4 == 0 else "K") + ("-" if i == 0 else "E") for i in range(24))
+    tf_config.num_layers = 48
+    tf_config.hybrid_layer_pattern = pattern
+    tf_config.moe_layer_freq = [int(symbol == "E") for symbol in pattern]
+    tf_config.context_parallel_size = cp_size
+    logical_layers = list(range(1, 24))
+    model = torch.nn.ModuleList([FakeTopKRouter(2 * i + 2) for i in logical_layers])
+    hf_config = SimpleNamespace(model_type="bailing_hybrid", num_hidden_layers=24)
+    nested = lambda parts: torch.nested.as_nested_tensor(parts, layout=torch.jagged)
+    input_ids = nested([torch.arange(4), torch.arange(3)])
+    rows = torch.arange(24).view(1, 24, 1).expand(3, 24, 2).clone()
+    routes = (
+        nested([rows, rows.clone()])
+        if mode == "R3"
+        else nested([rows[:1, 1:].expand(4, 23, 2).clone(), rows[:, 1:].clone()])
+    )
+    baseline = nested([torch.arange(1, 24).view(1, 23, 1).expand(n, 23, 2).clone() for n in (4, 3)])
+    probs = nested([part.float() / 100 for part in baseline.unbind()])
+    monkeypatch.setattr(
+        router_replay_utils, "preprocess_thd_engine", lambda x, **kwargs: (x.values().unsqueeze(0), None, None)
+    )
+    helper = router_replay_utils.RouterReplayHelper
+    monkeypatch.setattr(helper, "is_replay_backward_action", lambda *args, **kwargs: False)
+    monkeypatch.setattr(helper, "is_replay_forward_action", lambda *args, **kwargs: not observe)
+    monkeypatch.setattr(helper, "is_observe_action", lambda *args, **kwargs: observe)
+
+    class ReachedModelForward(Exception):
+        pass
+
+    def dispatch(*args, **kwargs):
+        router_replay_utils.set_router_replay_data(*args, **kwargs)
+        raise ReachedModelForward
+
+    path = Path(__file__).resolve().parents[3] / "verl/workers/engine/megatron/transformer_impl.py"
+    tree = ast.parse(path.read_text())
+    engine = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MegatronEngineWithLMHead"
+    )
+    forward = next(node for node in engine.body if isinstance(node, ast.FunctionDef) and node.name == "forward_step")
+    namespace = {
+        "get_device_id": lambda: "cpu",
+        "tu": SimpleNamespace(get_non_tensor_data=lambda data, key, default=None: default),
+        "DatasetPadMode": SimpleNamespace(NO_PADDING="no_padding"),
+        "unwrap_model": lambda model: model,
+        "RouterReplayHelper": helper,
+        "align_r3_router_replay_data": router_replay_utils.align_r3_router_replay_data,
+        "build_r3_replay_mask": router_replay_utils.build_r3_replay_mask,
+        "set_router_replay_data": dispatch,
+    }
+    exec("from __future__ import annotations\n" + ast.unparse(forward), namespace)
+
+    class Batch(dict):
+        def to(self, device):
+            return self
+
+    batch = Batch(temperature=1.0, response_mask=torch.ones(2, 2, dtype=torch.bool))
+    owner = SimpleNamespace(
+        engine_config=SimpleNamespace(
+            use_fused_kernels=False,
+            pad_to_length=False,
+            dynamic_context_parallel=False,
+            router_replay=SimpleNamespace(mode=mode),
+        ),
+        model_config=SimpleNamespace(hf_config=hf_config),
+        tf_config=tf_config,
+        enable_routing_replay=not observe,
+        enable_routing_observation=observe,
+        _get_context_parallel_layout=lambda model: "zigzag",
+        prepare_model_inputs=lambda batch: dict(
+            input_ids=input_ids,
+            attention_mask=None,
+            multi_modal_inputs=None,
+            loss_mask=batch["response_mask"],
+            routed_experts=routes,
+            old_router_probs=probs,
+            old_native_experts=baseline,
+        ),
+    )
+    with pytest.raises(ReachedModelForward):
+        namespace["forward_step"](owner, iter([batch]), model, None, None)
+    for logical, router in zip(logical_layers, _routers(model), strict=True):
+        expected = torch.full((7, 2), logical, dtype=torch.long)
+        if mode == "R3":
+            expected[3] = 0  # Missing final route; replay mask excludes it.
+            assert not router.target_replay_mask[3]
+        torch.testing.assert_close(router.target_topk_idx, expected)
+        torch.testing.assert_close(router.target_topk_probs, torch.full((7, 2), logical / 100))
+        torch.testing.assert_close(router.native_baseline_idx, torch.full((7, 2), logical, dtype=torch.long))
+    # Conversion must not mutate routes stored in the replay buffer.
+    assert routes.unbind()[0].shape[1] == (24 if mode == "R3" else 23)
+
+
+def test_ling_r3_rejects_already_compacted_or_invalid_layout():
+    config = SimpleNamespace(
+        num_layers=48,
+        hybrid_layer_pattern="K-" + "KE" * 23,
+        moe_layer_freq=[0, 0] + [0, 1] * 23,
+    )
+    hf = SimpleNamespace(model_type="bailing_hybrid", num_hidden_layers=24)
+    ids = torch.nested.as_nested_tensor([torch.arange(3)], layout=torch.jagged)
+    routes = torch.nested.as_nested_tensor([torch.zeros(3, 23, 2, dtype=torch.int64)], layout=torch.jagged)
+    with pytest.raises(ValueError, match="24 logical rollout layers"):
+        router_replay_utils.align_r3_router_replay_data(routes, ids, hf_config=hf, tf_config=config)
+    config.hybrid_layer_pattern = "E" * 48
+    with pytest.raises(ValueError, match="Unsupported Ling HybridModel"):
+        router_replay_utils.align_r3_router_replay_data(routes, ids, hf_config=hf, tf_config=config)
+
+
+@pytest.mark.parametrize("model_type", ["bailing_hybrid", "qwen3_moe"])
+def test_r3_keeps_one_to_one_layer_layout(model_type):
+    routes = torch.nested.as_nested_tensor([torch.arange(24).view(3, 4, 2)], layout=torch.jagged)
+    ids = torch.nested.as_nested_tensor([torch.arange(3)], layout=torch.jagged)
+    aligned = router_replay_utils.align_r3_router_replay_data(
+        routes,
+        ids,
+        hf_config=SimpleNamespace(model_type=model_type, num_hidden_layers=4),
+        tf_config=SimpleNamespace(num_layers=4),
+    )
+    torch.testing.assert_close(aligned.values(), routes.values())
