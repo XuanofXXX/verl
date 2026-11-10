@@ -375,3 +375,41 @@ def test_preprocess_thd_engine_pads_short_topk_sequence_dimension(monkeypatch):
     torch.testing.assert_close(packed, torch.zeros_like(packed))
     torch.testing.assert_close(position_ids, torch.tensor([[1, 0]], dtype=torch.long))
     assert packed_seq_params.local_cp_size == 2
+
+
+@pytest.mark.parametrize("forward_only", [True, False])
+def test_score_centering_synthetic_padding_packs_with_real_sequences(monkeypatch, forward_only):
+    from verl.trainer.ppo.padding_utils import SYNTHETIC_PADDING_SEQ_LEN, construct_minimal_padding_template
+    from verl.utils.score_centering import score_centering_log_probs
+
+    mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1)
+    length, vocab, k = 173, 13, 3
+    source = {
+        "input_ids": torch.arange(length) % vocab,
+        "sc_topk_ids": torch.arange(k).expand(length, k).clone(),
+        "sc_topk_logprobs": torch.full((length, k), -2.0),
+    }
+    padding, tag = construct_minimal_padding_template(source, {}, eos_token_id=1)
+    assert tag["is_padding"]
+    assert padding["sc_topk_ids"].shape == (SYNTHETIC_PADDING_SEQ_LEN, k)
+    assert torch.isneginf(padding["sc_topk_logprobs"]).all()
+    torch.testing.assert_close(source["sc_topk_logprobs"], torch.full((length, k), -2.0))
+
+    def pack(key, need_roll=False):
+        rows = _nested_tensor([source[key], padding[key]])
+        return mcore_util.preprocess_thd_engine(rows, need_roll=need_roll)[0]
+
+    labels = pack("input_ids", need_roll=True)
+    ids, qlogp = pack("sc_topk_ids"), pack("sc_topk_logprobs")
+    z = torch.randn(*labels.shape, vocab, requires_grad=not forward_only)
+    with torch.set_grad_enabled(not forward_only):
+        lp, correction = score_centering_log_probs(z, labels, ids, qlogp, chunk_size=32)
+        assert not correction[:, length:].any()
+        assert torch.isfinite(lp).all()
+        if not forward_only:
+            # V1's synthetic response mask removes the entire padding sample.
+            mask = torch.ones_like(lp)
+            mask[:, length:] = 0
+            ((lp - correction) * mask).sum().backward()
+            assert not z.grad[:, length:].any()
+            assert torch.isfinite(z.grad).all()

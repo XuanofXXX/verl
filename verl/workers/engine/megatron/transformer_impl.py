@@ -1661,6 +1661,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
         logits_processor_func: Callable,
         batch: TensorDict,
         data_format: str,
+        sc_topk_ids=None,
+        sc_topk_logprobs=None,
     ):
         assert logits.shape[:2] == label.shape[:2]
         # avoid non-positive temperature such as padding
@@ -1668,6 +1670,14 @@ class MegatronEngineWithLMHead(MegatronEngine):
         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
         logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
         ret = {}
+        if sc_topk_ids is not None:
+            from verl.utils.score_centering import score_centering_log_probs
+
+            if mpu.get_tensor_model_parallel_world_size() != 1:
+                raise NotImplementedError("Score centering currently requires actor TP=1")
+            ret["log_probs"], ret["score_centering_correction"] = score_centering_log_probs(
+                logits, label, sc_topk_ids, sc_topk_logprobs
+            )
         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
         if calculate_sum_pi_squared:
             ret["sum_pi_squared"] = vocab_parallel_sum_pi_squared(logits)
@@ -1682,11 +1692,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
             #     )
             if self.engine_config.entropy_from_logits_with_chunking:
                 entropy = vocab_parallel_entropy_with_chunking(
-                    logits,
+                    logits.clone() if sc_topk_ids is not None else logits,
                     chunk_size=self.engine_config.entropy_from_logits_chunk_size,
                 )
             else:
-                entropy = vocab_parallel_entropy(logits)
+                entropy = vocab_parallel_entropy(logits.clone() if sc_topk_ids is not None else logits)
 
             ret["entropy"] = entropy
         else:
@@ -1695,7 +1705,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # logits_processor_func return tensors with shape (1, total_nnz/cp_size)
         if distillation_use_topk:
             ret.update(logits_processor_func(student_logits=logits_bak, data=batch, data_format=data_format))
-        if not distillation_only:
+        if not distillation_only and sc_topk_ids is None:
             ret["log_probs"] = vocab_parallel_log_probs_from_logits(logits_bak, label)
 
         return ret
@@ -1729,6 +1739,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
         if pad_to_length_bucket is not None and self.enable_routing_replay:
             raise RuntimeError("pad_to_length is not supported with router replay")
 
+        if "sc_topk_ids" in batch and use_fused_kernels:
+            raise ValueError("Score centering requires use_fused_kernels=False")
         if calculate_sum_pi_squared and use_fused_kernels:
             raise NotImplementedError(
                 "calculate_sum_pi_squared=True is not supported with use_fused_kernels=True: "
@@ -1854,6 +1866,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 "loss_mask": loss_mask,
                 "response_attention_mask": response_attention_mask,
             }
+
+            if "sc_topk_ids" in batch:
+                logits_processor_args["sc_topk_ids"] = batch["sc_topk_ids"]
+                logits_processor_args["sc_topk_logprobs"] = batch["sc_topk_logprobs"]
 
             mtp_loss_normalization_factor = None
             if (

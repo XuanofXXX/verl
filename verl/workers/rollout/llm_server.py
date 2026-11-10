@@ -278,6 +278,11 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             log_probs=[],
             num_preempted=0,
         )
+        rollout_config = getattr(getattr(self.config, "actor_rollout_ref", None), "rollout", None)
+        sc_topk = getattr(rollout_config, "score_centering_topk", 0)
+        if sc_topk:
+            final_output.extra_fields["sc_topk_ids"] = []
+            final_output.extra_fields["sc_topk_logprobs"] = []
         min_global_steps, max_global_steps = None, None
         # Prefix-cache hits are reported per prefill. The base client returns the
         # server's TokenOutput directly (so sync mode surfaces num_cached_tokens),
@@ -300,6 +305,18 @@ class FullyAsyncLLMServerClient(LLMServerClient):
             )
 
             # 2. merge output into final_output
+            # A resume may run after a weight sync: concatenate the distributions
+            # recorded for each segment, never overwrite earlier sampler data.
+            # Empty aborted attempts have no token distributions to contribute.
+            if sc_topk and output.token_ids:
+                for key in ("sc_topk_ids", "sc_topk_logprobs"):
+                    rows = output.extra_fields.get(key)
+                    if rows is None or len(rows) != len(output.token_ids):
+                        raise RuntimeError(
+                            f"Score centering: rollout segment has {len(output.token_ids)} tokens but "
+                            f"{key} has {None if rows is None else len(rows)} rows"
+                        )
+                    final_output.extra_fields[key].extend(rows)
             final_output.token_ids.extend(output.token_ids)
             if output.log_probs is not None:
                 final_output.log_probs.extend(output.log_probs)

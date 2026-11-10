@@ -176,6 +176,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
+    original_data = data
     data = data.select(*fields)
     # from_jagged tensors without cached max_seqlen may pad to the total
     # packed token count. Use the policy's response layout explicitly for
@@ -215,7 +216,24 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         if "espo" in loss_mode:
             raise NotImplementedError("Routing importance correction supports vanilla/gspo/geo_mean, not ESPO")
 
-    if "espo" not in loss_mode:
+    if loss_mode == "score_centering":
+        if any(value is not None for value in (rollout_is_weights, routing_regret_weights, router_shift_weights)):
+            raise ValueError("Pure score centering cannot be combined with importance weights")
+        correction = model_output.get("score_centering_correction")
+        if correction is None:
+            raise ValueError("Score centering requires sampler top-k capture and unfused Megatron logits")
+        correction = no_padding_2_padding(correction, original_data)
+        pg_loss = agg_loss(
+            loss_mat=-advantages * (log_prob - correction),
+            loss_mask=response_mask,
+            loss_agg_mode=loss_agg_mode,
+            **config.global_batch_info,
+        )
+        pg_metrics = {
+            "actor/score_centering_correction": masked_mean(correction.detach(), response_mask).item(),
+            "actor/score_centering_abs_correction": masked_mean(correction.detach().abs(), response_mask).item(),
+        }
+    elif "espo" not in loss_mode:
         policy_loss_fn = get_policy_loss_fn(loss_mode)
         if routing_regret_weights is not None and loss_mode != "vanilla":
             raise NotImplementedError(

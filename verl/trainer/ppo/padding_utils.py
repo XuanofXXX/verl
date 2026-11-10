@@ -103,6 +103,18 @@ def construct_minimal_padding_template(
     routed_experts = build_padding_routed_experts(template_sample.get("routed_experts"), input_ids.size(0))
 
     sequence_length = input_ids.size(0)
+    # SC fields are aligned to predictor positions across the full input.
+    # Synthetic samples must not retain the real template's sequence length
+    # or sampler distribution: no actions were sampled for these rows.
+    sc_topk_ids = template_sample.get("sc_topk_ids")
+    if sc_topk_ids is not None:
+        template_sample["sc_topk_ids"] = sc_topk_ids.new_zeros((sequence_length, *sc_topk_ids.shape[1:]))
+    sc_topk_logprobs = template_sample.get("sc_topk_logprobs")
+    if sc_topk_logprobs is not None:
+        template_sample["sc_topk_logprobs"] = sc_topk_logprobs.new_full(
+            (sequence_length, *sc_topk_logprobs.shape[1:]), -torch.inf
+        )
+
     teacher_ids = template_sample.get("teacher_ids")
     if teacher_ids is not None:
         template_sample["teacher_ids"] = teacher_ids.new_full((sequence_length, *teacher_ids.shape[1:]), eos_token_id)

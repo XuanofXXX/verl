@@ -621,6 +621,11 @@ class vLLMHttpServer:
             f"max_tokens {max_tokens} not in valid range [1, {max_possible_tokens}]"
         )
         sampling_params["logprobs"] = 0 if sampling_params.pop("logprobs", False) else None
+        sc_topk = self.config.get("score_centering_topk", 0)
+        if sc_topk:
+            if self.config.logprobs_mode != "processed_logprobs":
+                raise ValueError("Score centering requires processed sampler logprobs")
+            sampling_params["logprobs"] = sc_topk
         sampling_params.setdefault("repetition_penalty", self.config.get("repetition_penalty", 1.0))
         sampling_params.setdefault("ignore_eos", self.config.get("ignore_eos", False))
         # Inject per-request seed for deterministic sampling when full_determinism is enabled.
@@ -724,6 +729,13 @@ class vLLMHttpServer:
         log_probs = None
         if sampling_params.logprobs is not None:
             log_probs = [logprobs[token_ids[i]].logprob for i, logprobs in enumerate(final_res.outputs[0].logprobs)]
+
+        if sc_topk:
+            from verl.utils.score_centering import extract_sampler_topk
+
+            ids, logps = extract_sampler_topk(final_res.outputs[0].logprobs, sc_topk)
+            extra_fields["sc_topk_ids"] = ids
+            extra_fields["sc_topk_logprobs"] = logps
 
         routed_experts = None
         if self.config.enable_rollout_routing_replay:

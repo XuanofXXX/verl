@@ -194,6 +194,7 @@ class RolloutConfig(BaseConfig):
     pipeline_model_parallel_size: int = 1
     moe_tensor_parallel_size: int = 1
     max_num_batched_tokens: int = 8192
+    score_centering_topk: int = 0  # Opt-in sampler distribution capture for V1 ALFWorld.
     logprobs_mode: Optional[str] = "processed_logprobs"
     scheduling_policy: Optional[str] = "fcfs"
 
