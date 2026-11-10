@@ -375,6 +375,10 @@ def make_megatron_module(
         post_model_creation_callbacks.append(value_model_hook)
     if override_model_config.get("moe_config", {}).get("freeze_moe_router", False):
         post_model_creation_callbacks.append(freeze_moe_router)
+    if override_model_config.get("moe_config", {}).get("freeze_shared_experts", False):
+        from verl.utils.megatron.freezing import freeze_shared_experts
+
+        post_model_creation_callbacks.append(freeze_shared_experts)
 
     # When using PEFT with Megatron-Bridge, we must apply PEFT transformation
     # BEFORE wrapping the model in DDP. This is required because:
@@ -414,7 +418,7 @@ def make_megatron_module(
 
         provider.register_pre_wrap_hook(peft_info_hook)
 
-    # Register post-creation callbacks (make_value_model, freeze_moe_router) as pre-wrap hooks
+    # Register value-head and parameter-freezing callbacks before DDP builds gradient buffers.
     for callback in post_model_creation_callbacks:
         provider.register_pre_wrap_hook(callback)
 
