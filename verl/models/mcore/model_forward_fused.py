@@ -218,6 +218,28 @@ def fused_forward_model_engine(vision_model: bool = False):
                 model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
             )
         input_ids_rmpad = input_ids_rmpad.contiguous()
+        # --- R3 diagnostic (remove after debugging) ---
+        # if (
+        #     torch.distributed.is_available()
+        #     and torch.distributed.is_initialized()
+        #     and torch.distributed.get_rank() == 0
+        #     and _R3_FWD_PRE_CHK["n"] < _R3_FWD_PRE_CHK["limit"]
+        # ):
+        #     _shape = list(input_ids_rmpad.shape)
+        #     if input_ids.is_nested:
+        #         _in_seqlens = input_ids.offsets().diff().tolist()
+        #     else:
+        #         _in_seqlens = []
+        #     _csl_p = getattr(packed_seq_params, "cu_seqlens_padded", None)
+        #     _padded = _csl_p.diff().tolist() if _csl_p is not None else []
+        #     print(
+        #         f"[R3-CHK] fwd_preprocess: rmpad_shape={_shape} "
+        #         f"input_ids_per_sample={_in_seqlens} sum_input={sum(_in_seqlens)} "
+        #         f"packed_per_sample_padded={_padded} sum_padded={sum(_padded)}",
+        #         flush=True,
+        #     )
+        #     _R3_FWD_PRE_CHK["n"] += 1
+        # --- end R3 diagnostic ---
 
         model_kwargs = {}
         if router_padding_mask is not None:
