@@ -66,7 +66,7 @@ class Server:
         return SimpleNamespace(token_ids=[97], log_probs=[-0.5], extra_fields={})
 
 
-def make_agent(budget=100, steps=50, fail=False, replay=False):
+def make_agent(budget=100, steps=50, fail=False, replay=False, server=None, max_envs=128):
     config = OmegaConf.create(
         {
             "actor_rollout_ref": {
@@ -80,12 +80,13 @@ def make_agent(budget=100, steps=50, fail=False, replay=False):
     )
     return module.ALFWorldAgentLoop(
         trainer_config=DictConfigWrap(config=config),
-        server_manager=Server(fail),
+        server_manager=server if server is not None else Server(fail),
         tokenizer=Tokenizer(),
         processor=None,
         dataset_cls=None,
         data_config=DictConfigWrap(config=OmegaConf.create({})),
         max_steps=steps,
+        max_concurrent_envs=max_envs,
     )
 
 
@@ -133,6 +134,77 @@ async def test_parallel_trajectories_own_environments(monkeypatch):
     assert len(Environment.instances) == 3
     assert all(env.closed and env.steps == 2 for env in Environment.instances)
     assert all(result.reward_score == 1 for result in results)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_concurrency_limit_is_shared_by_distinct_trajectory_instances(monkeypatch, fail):
+    server = Server()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    active, peak = 0, 0
+    Environment.instances = []
+    monkeypatch.setattr(module, "ALFWorldProcessEnvironment", Environment)
+
+    async def episode(self, env, *args):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            entered.set()
+        try:
+            await release.wait()
+            if fail:
+                raise RuntimeError("environment failed")
+            return "ok"
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(module.ALFWorldAgentLoop, "_run_episode", episode)
+    agents = [make_agent(server=server, max_envs=2) for _ in range(8)]
+    tasks = [asyncio.create_task(agent.run({}, extra_info={"game_file": "same"})) for agent in agents]
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert len(Environment.instances) == 2  # Slots are acquired before Popen.
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert peak == 2
+    assert len(Environment.instances) == 8
+    assert all(env.closed for env in Environment.instances)
+    if fail:
+        assert all(isinstance(result, RuntimeError) for result in results)
+    else:
+        assert results == ["ok"] * 8
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_creation_closes_environment_before_releasing_slot(monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    class SlowEnvironment(Environment):
+        def __init__(self, game):
+            super().__init__(game)
+            started.set()
+            assert release.wait(timeout=5)
+
+    Environment.instances = []
+    monkeypatch.setattr(module, "ALFWorldProcessEnvironment", SlowEnvironment)
+    agent = make_agent(max_envs=1)
+    task = asyncio.create_task(agent.run({}, extra_info={"game_file": "same"}))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert Environment.instances[0].closed
+    result = await asyncio.wait_for(agent.run({}, extra_info={"game_file": "same"}), timeout=5)
+    assert result.reward_score == 1
+    assert Environment.instances[-1].closed
 
 
 def test_invalid_action_does_not_advance_environment():
@@ -307,3 +379,65 @@ def test_real_environment_subprocesses():
     with ThreadPoolExecutor(max_workers=2) as pool:
         observations = list(pool.map(play, range(2)))
     assert observations[0] == observations[1]
+
+
+@pytest.mark.asyncio
+async def test_score_centering_multiturn_distributions_reach_v1_queue(monkeypatch):
+    from verl.trainer.ppo.v1 import agent_loop_tq
+
+    monkeypatch.setattr(module, "ALFWorldProcessEnvironment", Environment)
+    agent = make_agent()
+    agent.rollout_config.score_centering_topk = 2
+    calls = 0
+
+    async def generate(**kwargs):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            token_ids=[97],
+            log_probs=[-0.5],
+            routed_experts=None,
+            num_preempted=0,
+            stop_reason="completed",
+            extra_fields={"sc_topk_ids": [[calls, calls + 10]], "sc_topk_logprobs": [[-0.5, -1.5]]},
+        )
+
+    from verl.workers.rollout.llm_server import FullyAsyncLLMServerClient, LLMServerClient
+
+    async def server_generate(self, **kwargs):
+        return await generate(**kwargs)
+
+    monkeypatch.setattr(LLMServerClient, "generate", server_generate)
+    agent.server_manager = FullyAsyncLLMServerClient(
+        config=OmegaConf.create(
+            {
+                "actor_rollout_ref": {
+                    "rollout": {
+                        "name": "vllm",
+                        "response_length": 100,
+                        "score_centering_topk": 2,
+                    }
+                }
+            }
+        ),
+        load_balancer_handle=None,
+    )
+    output = await agent.run({"logprobs": True}, extra_info={"game_file": "a"})
+    publish = AsyncMock()
+    monkeypatch.setattr(agent_loop_tq.tq, "async_kv_batch_put", publish)
+    worker = SimpleNamespace(
+        _compute_score=AsyncMock(),
+        _compute_teacher_logprobs=AsyncMock(),
+        _compute_multi_modal_inputs=lambda *args: None,
+        _compute_position_ids=lambda ids, *args: torch.arange(ids.shape[-1]).unsqueeze(0),
+    )
+    worker_class = agent_loop_tq.AgentLoopWorkerTQ.__ray_metadata__.modified_class
+    await worker_class._agent_loop_postprocess(worker, output, validate=False, uid="game", session_id=0, global_steps=1)
+    fields = publish.call_args.kwargs["fields"]
+    ids, logps = fields["sc_topk_ids"][0], fields["sc_topk_logprobs"][0]
+    prompt_len = len(output.prompt_ids)
+    assert len(ids) == len(fields["input_ids"][0])
+    predicted_mask = torch.tensor([0] * (prompt_len - 1) + output.response_mask + [0]).bool()
+    assert ids[predicted_mask].tolist() == [[1, 11], [2, 12]]
+    assert torch.isneginf(logps[~predicted_mask]).all()
+    assert "sc_topk_ids" not in output.as_dict()["extra_fields"]

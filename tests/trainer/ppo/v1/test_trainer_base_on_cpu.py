@@ -132,6 +132,16 @@ def test_builtin_sync_failure_refill_forces_single_prompt_generation():
     assert sampler.gen_batch_size == 1
 
 
+def test_alfworld_config_rejects_rollout_errors_in_v1_sampler():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[4] / "verl/trainer/config/ppo_alfworld_trainer.yaml"
+    config = OmegaConf.load(path)
+    trainer = _trainer_with_filter_groups({"enable": False})
+    trainer.config.trainer.v1.sampler.sampler_kwargs = config.trainer.v1.sampler.sampler_kwargs
+    assert trainer._build_replay_buffer().fail_on_rollout_error is True
+
+
 def test_sync_failure_refill_overrides_dataloader_generation_batch_size():
     trainer = _trainer_with_filter_groups({"enable": False})
     trainer.config.trainer.v1.sampler.sync_refill_failed_groups = True
