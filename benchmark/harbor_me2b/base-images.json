@@ -1,0 +1,31 @@
+{
+  "python:3.13-slim-bookworm": {
+    "source_image": "docker.1ms.run/library/python:3.13-slim-bookworm",
+    "alias": "tb2-base-python-3-13-slim-bookworm"
+  },
+  "python:3.10-slim-bookworm": {
+    "source_image": "docker.1ms.run/library/python:3.10-slim-bookworm",
+    "alias": "tb2-base-python-3-10-slim-bookworm"
+  },
+  "python:3.11-slim": {
+    "source_image": "docker.1ms.run/library/python:3.11-slim",
+    "alias": "tb2-base-python-3-11-slim"
+  },
+  "python:3.11": {
+    "source_image": "docker.1ms.run/library/python:3.11",
+    "alias": "tb2-base-python-3-11"
+  },
+  "debian:13.0-slim": {
+    "source_image": "docker.1ms.run/library/debian:13.0-slim",
+    "alias": "tb2-base-debian-13-0-slim"
+  },
+  "debian:bullseye-slim": {
+    "source_image": "docker.1ms.run/library/debian:bookworm-slim",
+    "effective_image": "debian:bookworm-slim",
+    "alias": "tb2-base-debian-bookworm-slim",
+    "substitution_reason": "User requested Debian 12 replacement for unavailable Bullseye base on 2026-10-22",
+    "run_replacements": {
+      "apt install -y telnet netcat expect tmux asciinema": "apt install -y telnet netcat-traditional expect tmux asciinema"
+    }
+  }
+}

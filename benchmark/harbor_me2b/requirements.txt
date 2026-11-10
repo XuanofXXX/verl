@@ -1,0 +1,5 @@
+# Install Harbor from official PyPI if the company mirror only has harbor==0.1.
+harbor==0.24.0
+# Install separately from the company SDK index documented in sandbox.md.
+mt-e2b==0.0.7
+mini-swe-agent==2.4.6
