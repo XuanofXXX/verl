@@ -159,6 +159,9 @@ class ReplayBuffer:
         self.max_off_policy_threshold = max_off_policy_threshold
         self.max_off_policy_strategy = max_off_policy_strategy
         self.sampler_kwargs = sampler_kwargs
+        # Opt-in for tasks requiring complete rollout groups (e.g. ALFWorld
+        # GRPO). A simulator/RPC failure must never become synthetic padding.
+        self.fail_on_rollout_error = bool(sampler_kwargs.get("fail_on_rollout_error", False))
         self.poll_interval = poll_interval
         self.refill_fn = refill_fn
         self.filter_groups_metric = filter_groups_metric
@@ -235,6 +238,14 @@ class ReplayBuffer:
                         case "finished":
                             self.finished_keys[partition_id].add(key)
                         case "failure":
+                            if self.fail_on_rollout_error:
+                                raise RuntimeError(
+                                    f"Rollout group failed in {partition_id}: uid={key}, "
+                                    f"failed_sessions={tag.get('failed_sessions', 'unknown')}/"
+                                    f"{tag.get('expected_sessions', 'unknown')}; "
+                                    f"{tag.get('error', 'see AgentLoopWorkerTQ log')}. "
+                                    "Refusing to train or validate on a partial rollout group."
+                                )
                             self.failure_keys[partition_id].add(key)
                         case _:
                             raise ValueError(f"Unknown status: {tag['status']}")

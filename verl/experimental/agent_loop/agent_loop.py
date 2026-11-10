@@ -150,6 +150,17 @@ class AgentLoopOutput(BaseModel):
         # Mutating a default dict does not add the field to Pydantic's fields-set,
         # so model_dump(exclude_unset=True) can omit populated extra fields.
         extra_fields = output.setdefault("extra_fields", self.extra_fields.copy())
+        if "sc_topk_ids" in extra_fields:
+            from verl.utils.score_centering import align_sampler_topk
+
+            output.update(
+                align_sampler_topk(
+                    extra_fields.pop("sc_topk_ids"),
+                    extra_fields.pop("sc_topk_logprobs"),
+                    len(self.prompt_ids),
+                    self.response_mask,
+                )
+            )
         teacher_ids, teacher_logprobs = (
             extra_fields.pop("teacher_ids", None),
             extra_fields.pop("teacher_logprobs", None),

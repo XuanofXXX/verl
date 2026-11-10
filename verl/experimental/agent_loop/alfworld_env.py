@@ -82,13 +82,17 @@ class ALFWorldProcessEnvironment:
 
     def _request(self, command, **kwargs):
         import json
-        import select
+        import selectors
 
         if self.process.poll() is not None:
             raise RuntimeError(f"ALFWorld environment exited with code {self.process.returncode}")
         self.process.stdin.write(json.dumps({"command": command, **kwargs}) + "\n")
         self.process.stdin.flush()
-        ready, _, _ = select.select([self.process.stdout], [], [], self.timeout)
+        # Ray workers can hold pipe descriptors above select()'s FD_SETSIZE.
+        # DefaultSelector uses epoll/poll on Linux and closes its own fd here.
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.process.stdout, selectors.EVENT_READ)
+            ready = selector.select(self.timeout)
         if not ready:
             raise TimeoutError(f"ALFWorld {command} exceeded {self.timeout}s")
         line = self.process.stdout.readline()
@@ -109,12 +113,17 @@ class ALFWorldProcessEnvironment:
         import subprocess
 
         # EOF lets the child close normally. Bound cleanup even after a timeout.
-        self.process.stdin.close()
         try:
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            try:
+                self.process.stdin.close()
+            except BrokenPipeError:
+                # A failed child can exit with a request still buffered.
+                pass
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
         finally:
             self.process.stdout.close()
 

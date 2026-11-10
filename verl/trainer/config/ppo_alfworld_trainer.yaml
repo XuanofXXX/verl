@@ -10,3 +10,11 @@ actor_rollout_ref:
       agent_loop_config_path: ${oc.env:VERL_DIR}/examples/alfworld/agent_loop.yaml
     multi_turn:
       enable: true
+
+trainer:
+  v1:
+    sampler:
+      sampler_kwargs:
+        # An environment exception is not a task failure/reward=0. Preserve
+        # complete GRPO groups instead of training on successful siblings only.
+        fail_on_rollout_error: true

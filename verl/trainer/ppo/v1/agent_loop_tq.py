@@ -144,12 +144,20 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 status = "failure"
             else:
                 status = "finished"
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
+            tag = {"status": status, "expected_sessions": n, "failed_sessions": len(session_errors)}
+            if session_errors:
+                error = session_errors[0]
+                tag["error"] = f"{type(error).__name__}: {error}"[:1000]
+            await tq.async_kv_put(key=uid, partition_id=partition_id, tag=tag)
         except Exception as e:
             logger.exception(f"Error in _run_prompt: {e}")
             if tasks:
                 await _settle_session_tasks(tasks)
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            await tq.async_kv_put(
+                key=uid,
+                partition_id=partition_id,
+                tag={"status": "failure", "error": f"{type(e).__name__}: {e}"[:1000]},
+            )
 
     async def _agent_loop_postprocess(
         self, output: AgentLoopOutput | list[AgentLoopOutput], validate, **kwargs
@@ -272,6 +280,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
 class AgentLoopManagerTQ(AgentLoopManager):
     def __init__(self, *args, **kwargs):
         self.agent_loop_workers_class = AgentLoopWorkerTQ
+        self._next_worker = 0
         super().__init__(*args, **kwargs)
 
     @classmethod
@@ -290,10 +299,11 @@ class AgentLoopManagerTQ(AgentLoopManager):
         Args:
             prompts (TensorDict): Input batch from train or validation dataset.
         """
-        chunkes = prompts.chunk(len(self.agent_loop_workers))
-        ray.get(
-            [
-                worker.generate_sequences.remote(chunk)
-                for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=False)
-            ]
-        )
+        if len(prompts) == 0:
+            return
+        # DAPO refills can contain fewer prompts than workers. Always starting
+        # at worker 0 concentrates their sessions/subprocess pipes on that actor.
+        workers = self.agent_loop_workers[self._next_worker :] + self.agent_loop_workers[: self._next_worker]
+        chunkes = prompts.chunk(len(workers))
+        self._next_worker = (self._next_worker + len(chunkes)) % len(workers)
+        ray.get([worker.generate_sequences.remote(chunk) for worker, chunk in zip(workers, chunkes, strict=False)])

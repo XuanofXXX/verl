@@ -13,6 +13,7 @@
 # limitations under the License.
 """ALFWorld multi-turn rollouts with per-trajectory environment ownership."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from uuid import uuid4
@@ -45,14 +46,29 @@ def _merge_rollout_routes(previous, current, token_count):
 
 
 class ALFWorldAgentLoop(AgentLoopBase):
-    def __init__(self, *args, max_steps=50, max_action_tokens=128, **kwargs):
+    def __init__(self, *args, max_steps=50, max_action_tokens=128, max_concurrent_envs=128, **kwargs):
         super().__init__(*args, **kwargs)
         self.max_steps = int(max_steps)
         self.max_action_tokens = int(max_action_tokens)
         if min(self.max_steps, self.max_action_tokens) < 1:
             raise ValueError("ALFWorld step and action token limits must be positive")
+        if type(max_concurrent_envs) is not int or max_concurrent_envs < 1:
+            raise ValueError("ALFWorld max_concurrent_envs must be a positive integer")
+        # AgentLoop instances are per trajectory; the client is shared by all
+        # trajectories in this Ray worker. Bound subprocesses, not just RPCs.
+        limiter = getattr(self.server_manager, "_alfworld_env_limiter", None)
+        if limiter is None:
+            limiter = (max_concurrent_envs, asyncio.Semaphore(max_concurrent_envs))
+            self.server_manager._alfworld_env_limiter = limiter
+        if limiter[0] != max_concurrent_envs:
+            raise ValueError("ALFWorld trajectories in one worker must share max_concurrent_envs")
+        self._env_slots = limiter[1]
 
     async def run(self, sampling_params, priority=0, **kwargs):
+        async with self._env_slots:
+            return await self._run_with_environment(sampling_params, priority, **kwargs)
+
+    async def _run_with_environment(self, sampling_params, priority, **kwargs):
         # One executor per trajectory serializes the blocking child-process RPCs.
         # PDDL translation and native state are isolated in the child process.
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -60,10 +76,16 @@ class ALFWorldAgentLoop(AgentLoopBase):
             async def call(fn, *args):
                 return await self.loop.run_in_executor(executor, partial(fn, *args))
 
-            env = await call(ALFWorldProcessEnvironment, kwargs["extra_info"]["game_file"])
+            env_future = self.loop.run_in_executor(
+                executor, partial(ALFWorldProcessEnvironment, kwargs["extra_info"]["game_file"])
+            )
             try:
+                # Cancellation must not discard the subprocess returned by an
+                # in-flight constructor before we can close it.
+                env = await asyncio.shield(env_future)
                 return await self._run_episode(env, call, sampling_params, int(priority))
             finally:
+                env = await env_future
                 await call(env.close)
 
     async def _run_episode(self, env, call, sampling_params, priority):
@@ -77,6 +99,8 @@ class ALFWorldAgentLoop(AgentLoopBase):
         metrics, extra_fields = {}, {}
         collect_routes = self.rollout_config.get("enable_rollout_routing_replay", False)
         routed_experts = None
+        sc_topk = self.rollout_config.get("score_centering_topk", 0)
+        sc_ids, sc_logps = [], []
         won, turns = False, 0
         request_id = uuid4().hex
         budget = self.rollout_config.response_length
@@ -107,7 +131,19 @@ class ALFWorldAgentLoop(AgentLoopBase):
             tokens = merged.token_ids
             if len(mask) > budget:
                 raise RuntimeError("ALFWorld generation exceeded the response token budget")
-            extra_fields.update(output.extra_fields or {})
+            turn_extra = dict(output.extra_fields or {})
+            if sc_topk:
+                ids = turn_extra.pop("sc_topk_ids", None)
+                logps = turn_extra.pop("sc_topk_logprobs", None)
+                if ids is None or logps is None or len(ids) != len(output.token_ids) or len(logps) != len(ids):
+                    raise RuntimeError("Score centering requires sampler top-k probabilities for every action token")
+                if merged.removed_prefix_token_count:
+                    raise RuntimeError("Score centering cannot remove tokens while appending an action")
+                sc_ids.extend(ids)
+                sc_logps.extend(logps)
+                if len(sc_ids) != len(mask):
+                    raise RuntimeError("Score centering action metadata is misaligned")
+            extra_fields.update(turn_extra)
             turns += 1
             text = self.tokenizer.decode(output.token_ids, skip_special_tokens=True)
             obs, won, done = await call(env.step, parse_action(text))
@@ -124,6 +160,15 @@ class ALFWorldAgentLoop(AgentLoopBase):
                 break
             if routed_experts is not None and merged.removed_prefix_token_count:
                 routed_experts = routed_experts[: -merged.removed_prefix_token_count]
+            if sc_topk:
+                removed = merged.removed_prefix_token_count
+                if removed:
+                    sc_ids, sc_logps = sc_ids[:-removed], sc_logps[:-removed]
+                added = len(next_mask) - len(sc_ids)
+                if added < 0:
+                    raise RuntimeError("Score centering context metadata is misaligned")
+                sc_ids.extend([[0] * sc_topk for _ in range(added)])
+                sc_logps.extend([[float("-inf")] * sc_topk for _ in range(added)])
             tokens, mask, logprobs = merged.token_ids, next_mask, next_logprobs
             messages = updated
 
@@ -134,6 +179,9 @@ class ALFWorldAgentLoop(AgentLoopBase):
                 "reward_extra_info": {"acc": float(won), "steps": turns},
             }
         )
+        if sc_topk:
+            extra_fields["sc_topk_ids"] = sc_ids
+            extra_fields["sc_topk_logprobs"] = sc_logps
         return AgentLoopOutput(
             prompt_ids=tokens[: len(tokens) - len(mask)],
             response_ids=tokens[len(tokens) - len(mask) :],

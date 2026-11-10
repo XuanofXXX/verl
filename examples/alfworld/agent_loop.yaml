@@ -2,3 +2,5 @@
   _target_: verl.experimental.agent_loop.alfworld_agent_loop.ALFWorldAgentLoop
   max_steps: 50
   max_action_tokens: 128
+  # Per Ray worker, shared across all trajectories and prompt refills.
+  max_concurrent_envs: 128
