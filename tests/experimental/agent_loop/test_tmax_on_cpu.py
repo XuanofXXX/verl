@@ -141,9 +141,7 @@ def test_runtime_config_overrides_fixed_sandbox(tmp_path, custom_logs):
         "trainer": {"default_local_dir": str(tmp_path / "experiment/checkpoint")},
         "tmax": {
             "sandbox": {
-                "log_dir": str(tmp_path / "custom logs")
-                if custom_logs
-                else str(tmp_path / "experiment"),
+                "log_dir": str(tmp_path / "custom logs") if custom_logs else str(tmp_path / "experiment"),
                 "command_timeout": 180,
                 "episode_timeout": 1200,
                 "verifier_timeout_override": 600,
@@ -242,6 +240,7 @@ async def test_tmax_output_through_v1_transfer_queue(replay, tool_format, action
             self.episode_timeout = 0.1
 
         monkeypatch.setattr(Environment, "start", start)
+
         async def timeout_after_action(**kwargs):
             if agent.server_manager.params:
                 await asyncio.Event().wait()
@@ -434,31 +433,18 @@ async def test_sandbox_command_limits_and_audit_log(tmp_path):
     class Backend:
         async def exec(self, command, timeout_sec):
             self.command, self.timeout = command, timeout_sec
-            return SimpleNamespace(
-                return_code=0,
-                stdout=json.dumps(
-                    {
-                        "exit_code": 124,
-                        "stdout": "abc",
-                        "stderr": "tim",
-                        "timed_out": True,
-                        "stdout_truncated": True,
-                        "stderr_truncated": True,
-                    }
-                ),
-                stderr="",
-            )
+            return SimpleNamespace(return_code=7, stdout="abcdef", stderr="timed out")
 
     sandbox = HarborSandbox.__new__(HarborSandbox)
     sandbox.environment = Backend()
     sandbox.paths = SimpleNamespace(trial_dir=tmp_path)
     sandbox.command_timeout, sandbox.output_chars = 5, 3
     result = await sandbox.execute("printf '$HOME'; false")
-    assert result["exit_code"] == 124
+    assert result["exit_code"] == 7
     assert result["stdout"] == "abc" and result["stderr"] == "tim"
-    assert result["timed_out"] and result["stdout_truncated"]
-    assert "ulimit -f" not in sandbox.environment.command
-    assert sandbox.environment.timeout == 35
+    assert not result["timed_out"] and result["stdout_truncated"]
+    assert sandbox.environment.command == "printf '$HOME'; false"
+    assert sandbox.environment.timeout == 5
     assert json.loads((tmp_path / "commands.jsonl").read_text())["command"] == "printf '$HOME'; false"
 
 

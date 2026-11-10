@@ -1,4 +1,11 @@
-"""Exercise the real sandbox command wrapper locally without Docker or ME2B."""
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+# SPDX-License-Identifier: Apache-2.0
+"""Check Harbor result formatting and delegation without Docker or ME2B.
+
+Execution, timeout cleanup and background-process lifetimes belong to the
+selected Harbor environment. Real ME2B command interruption is covered by
+benchmark/harbor_me2b/test_environment.py.
+"""
 
 import asyncio
 import json
@@ -7,6 +14,7 @@ import shlex
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -64,70 +72,64 @@ async def test_exit_status_and_short_output_are_preserved(sandbox):
 
 
 @pytest.mark.asyncio
-async def test_command_timeout_kills_descendants_and_remains_usable(sandbox, tmp_path):
-    marker = tmp_path / "should-not-exist"
-    result = await sandbox.execute(f"sleep 0.5; touch {shlex.quote(str(marker))}", timeout_sec=0.1)
+async def test_backend_timeout_is_audited_and_next_command_can_run(sandbox):
+    sandbox.environment.exec = AsyncMock(
+        side_effect=[TimeoutError(), SimpleNamespace(return_code=0, stdout="next\n", stderr="")]
+    )
+    result = await sandbox.execute("long command", timeout_sec=0.1)
     assert result["timed_out"] and result["exit_code"] == 124
-    await asyncio.sleep(0.6)
-    assert not marker.exists()
+    assert result["stdout"] == "" and "0.1s" in result["stderr"]
+    audit = json.loads((sandbox.paths.trial_dir / "commands.jsonl").read_text())
+    assert audit["timed_out"] and audit["command"] == "long command"
+    sandbox.environment.exec.assert_awaited_once_with("long command", timeout_sec=0.1)
     assert (await sandbox.execute("echo next"))["stdout"] == "next\n"
 
 
 @pytest.mark.asyncio
-async def test_timeout_escalates_when_command_ignores_sigterm(sandbox):
-    result = await sandbox.execute("trap '' TERM; echo ready; sleep 30", timeout_sec=2)
-    assert result["stdout"].startswith("ready")
-    assert result["exit_code"] == 137 and result["timed_out"]
-
-
-@pytest.mark.asyncio
-async def test_background_process_with_inherited_output_survives_return(sandbox, tmp_path):
-    marker = tmp_path / "background-completed"
-    release = tmp_path / "release"
-    code = (
-        "import pathlib, time; "
-        f"release = pathlib.Path({str(release)!r}); deadline = time.monotonic() + 15; "
-        "\nwhile not release.exists() and time.monotonic() < deadline: time.sleep(0.05)\n"
-        f"print('still-running', flush=True); pathlib.Path({str(marker)!r}).touch()"
+@pytest.mark.parametrize("exit_code", [0, 7, 124, 137, 143, -15])
+async def test_backend_exit_status_is_preserved_without_guessing_timeout(sandbox, exit_code):
+    sandbox.environment.exec = AsyncMock(
+        return_value=SimpleNamespace(return_code=exit_code, stdout="ready\n", stderr="")
     )
-    try:
-        result = await asyncio.wait_for(
-            sandbox.execute(shlex.join([sys.executable, "-c", code]) + " & echo started"), timeout=10
-        )
-        assert result["stdout"].startswith("started") and result["exit_code"] == 0
-        assert not marker.exists()
-    finally:
-        release.touch()
-    for _ in range(60):
-        if marker.exists():
-            break
-        await asyncio.sleep(0.1)
-    assert marker.exists()
-
-
-@pytest.mark.asyncio
-async def test_pkill_pattern_does_not_kill_command_harness(sandbox):
-    # A unique target keeps this real pkill regression isolated from host jobs.
-    from uuid import uuid4
-
-    target = "tmax-pkill-" + uuid4().hex
-    victim = await asyncio.create_subprocess_exec("bash", "-c", 'exec -a "$1" sleep 30', "bash", target)
-    try:
-        result = await sandbox.execute(f"pkill -f {shlex.quote(target)}; echo survived")
-        assert result["exit_code"] == 0
-        assert result["stdout"] == "survived\n"
-        assert not result["timed_out"]
-        assert await asyncio.wait_for(victim.wait(), timeout=5) == -15
-        assert (await sandbox.execute("echo next"))["stdout"] == "next\n"
-    finally:
-        if victim.returncode is None:
-            victim.kill()
-        await victim.wait()
-
-
-@pytest.mark.asyncio
-async def test_shell_signal_is_returned_as_command_result(sandbox):
-    result = await sandbox.execute("kill -TERM $$")
-    assert result["exit_code"] == 143
+    result = await sandbox.execute("backend command")
+    assert result["exit_code"] == exit_code and result["stdout"] == "ready\n"
+    # Only a backend TimeoutError reports a deadline; exit 124 can be intentional.
     assert not result["timed_out"]
-    assert (await sandbox.execute("printf '中文 \"quoted\"'"))["stdout"] == '中文 "quoted"'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command", ["sleep 30 & echo started", "pkill -f unique-target; echo survived", "kill -TERM $$"]
+)
+async def test_shell_commands_are_delegated_verbatim(sandbox, command):
+    sandbox.environment.exec = AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="ok", stderr=""))
+    await sandbox.execute(command, timeout_sec=60)
+    sandbox.environment.exec.assert_awaited_once_with(command, timeout_sec=10)
+
+
+@pytest.mark.asyncio
+async def test_json_stdout_is_tool_output_not_a_control_message(sandbox):
+    output = json.dumps({"exit_code": 0, "timed_out": False})
+    sandbox.environment.exec = AsyncMock(return_value=SimpleNamespace(return_code=7, stdout=output, stderr=""))
+    result = await sandbox.execute("printf json")
+    assert result["stdout"] == output and result["exit_code"] == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("connection lost"), asyncio.CancelledError()])
+async def test_backend_failure_or_cancellation_is_audited_and_propagated(sandbox, error):
+    sandbox.environment.exec = AsyncMock(side_effect=error)
+    with pytest.raises(type(error)):
+        await sandbox.execute("interrupted")
+    audit = json.loads((sandbox.paths.trial_dir / "commands.jsonl").read_text())
+    assert audit["error"] == type(error).__name__
+    assert "exit_code" not in audit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+async def test_invalid_command_timeout_is_rejected_before_execution(sandbox, timeout):
+    sandbox.environment.exec = AsyncMock()
+    with pytest.raises(ValueError, match="finite and positive"):
+        await sandbox.execute("never execute", timeout_sec=timeout)
+    sandbox.environment.exec.assert_not_awaited()

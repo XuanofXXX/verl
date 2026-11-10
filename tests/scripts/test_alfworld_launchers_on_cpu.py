@@ -32,6 +32,9 @@ FIELDS = (
 
 
 def capture(tmp_path, script):
+    python = tmp_path / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
     template = tmp_path / "scripts/hope/qwen3_30a3b_template.sh"
     template.parent.mkdir(parents=True)
     template.write_text(
@@ -58,7 +61,7 @@ PYTHON
 def test_launchers_select_alfworld_and_forward_overrides(tmp_path, monkeypatch, script):
     result = capture(tmp_path, script)
     assert result.returncode == 0, result.stderr
-    captured = json.loads(result.stdout)
+    captured = json.loads(result.stdout.splitlines()[-1])
     env = captured["env"]
     assert env["VERL_CONFIG_NAME"] == "ppo_alfworld_trainer.yaml"
     assert env["ENABLE_THINKING"].lower() == "false"
@@ -78,7 +81,7 @@ def test_launchers_select_alfworld_and_forward_overrides(tmp_path, monkeypatch, 
     assert cfg.actor_rollout_ref.rollout.agent.default_agent_loop == "alfworld"
     assert cfg.actor_rollout_ref.rollout.multi_turn.enable
     assert cfg.trainer.total_training_steps == 2
-    if script.name == "ling3_grpo_alfworld_score_centering.sh":
+    if "score" in script.name:
         assert cfg.actor_rollout_ref.rollout.score_centering_topk == 128
         assert cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs == 128
         assert not cfg.actor_rollout_ref.model.use_fused_kernels

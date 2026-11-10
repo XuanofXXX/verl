@@ -354,6 +354,10 @@ project_name=${PROJECT_NAME:-${WANDB_PROJECT:-MoE_RL}}
 export SWANLAB_PROJ_NAME="${SWANLAB_PROJ_NAME-${project_name}}"
 export SWANLAB_EXP_NAME="${SWANLAB_EXP_NAME-${WANDB_RUN_NAME}}"
 export SWANLAB_TAGS="${SWANLAB_TAGS-${WANDB_TAGS-}}"
+export SWANLAB_GROUP="${SWANLAB_GROUP-${WANDB_RUN_GROUP-}}"
+export SWANLAB_JOB_TYPE="${SWANLAB_JOB_TYPE-${WANDB_JOB_TYPE-}}"
+export SWANLAB_DESCRIPTION="${SWANLAB_DESCRIPTION-${WANDB_NOTES-}}"
+export SWANLAB_WORKSPACE="${SWANLAB_WORKSPACE-${WANDB_ENTITY-}}"
 
 
 VERL_DIR=${VERL_DIR:-"/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl"}

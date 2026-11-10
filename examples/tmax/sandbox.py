@@ -137,14 +137,15 @@ class HarborSandbox:
             await self.environment.start(force_build=False)
             await self.environment.run_healthcheck()
             result = await self.environment.exec(
-                "command -v bash && "
-                "test ! -e /tests/test.sh && test ! -e /solution/solve.sh",
+                "command -v bash && test ! -e /tests/test.sh && test ! -e /solution/solve.sh",
                 timeout_sec=30,
             )
             if result.return_code:
                 raise RuntimeError("Sandbox requires bash and must not expose tests or the oracle")
 
     async def execute(self, command, timeout_sec=None):
+        if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
+            raise ValueError("Command timeout must be finite and positive")
         timeout = min(self.command_timeout, timeout_sec) if timeout_sec is not None else self.command_timeout
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Command timeout must be finite and positive")

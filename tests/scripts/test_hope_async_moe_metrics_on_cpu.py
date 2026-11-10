@@ -24,7 +24,7 @@ import pytest
 from hydra import compose, initialize_config_dir
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPERIMENTS = ["math/qwen35_grpo.sh", "code_contests/qwen35/grpo_no_kl_qwen35.sh"]
+EXPERIMENTS = ["math/qwen35_grpo_math.sh", "code_contests/qwen35/grpo_no_kl_qwen35_cc.sh"]
 METRIC_FIELDS = (
     "parameter_metrics_interval",
     "parameter_metrics_include",
@@ -66,12 +66,23 @@ def _run_experiment(tmp_path, experiment, overrides=None, args=()):
     checkout = tmp_path / "checkout"
     template = checkout / "scripts/hope/qwen3_30a3b_template.sh"
     template.parent.mkdir(parents=True)
-    # The real template includes cluster bootstrap and environment dumps. Never
-    # execute it: capture only an explicit allowlist and the experiment's argv.
+    # Execute only the template's resource configuration block, excluding cluster
+    # bootstrap and environment dumps; capture an explicit environment allowlist.
+    shared = (ROOT / "scripts/hope/qwen3_30a3b_template.sh").read_text()
+    start = shared.index("# ----- separate async resource allocation")
+    end = shared.index("# ----- performance collection", start)
+    resource_setup = (
+        "EXTRA=()\nppo_mini_batch_size=$PPO_MINI_BATCH_SIZE\n"
+        "train_batch_size=$TRAIN_BATCH_SIZE\nrollout_n=$ROLLOUT_N\n"
+        + shared[start:end]
+        + '\nset -- "${EXTRA[@]}" "$@"\n'
+    )
     template.write_text(
         """#!/usr/bin/env bash
 set -euo pipefail
-exec "$TEST_PYTHON" - "$@" <<'PY'
+"""
+        + resource_setup
+        + """exec "$TEST_PYTHON" - "$@" <<'PY'
 import json, os, sys
 from pathlib import Path
 fields = json.loads(os.environ['TEST_CAPTURE_FIELDS'])

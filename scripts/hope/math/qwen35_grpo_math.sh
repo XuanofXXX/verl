@@ -36,7 +36,7 @@ export ENABLE_ROLLOUT_ROUTING_REPLAY=true
 export ENABLE_ROUTING_DRIFT_METRIC=true
 export ENABLE_POLICY_ROUTER_DRIFT=true
 # Independent module lists; [] disables one family. No attention metrics by default.
-export PARAMETER_METRICS_INTERVAL=1
+export PARAMETER_METRICS_INTERVAL=${PARAMETER_METRICS_INTERVAL:-1}
 export PARAMETER_METRICS_INCLUDE=${PARAMETER_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
 export GRADIENT_METRICS_INCLUDE=${GRADIENT_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
 export UPDATE_METRICS_INCLUDE=${UPDATE_METRICS_INCLUDE:-'["*.mlp", "*.mlp.*"]'}
