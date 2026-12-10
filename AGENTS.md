@@ -78,7 +78,31 @@ pre-commit install
 
 ### Trainer 改动必须覆盖 V1
 
-对 trainer 的功能、修复和指标改动，必须落实到 V1 trainer 的实际执行路径；不能只修改旧版 trainer 或公共函数。检查 V1 的数据获取、字段传递和日志调用，并增加或运行覆盖 V1 路径的相关测试。
+Trainer 的功能、修复和指标改动必须覆盖 V1 实际执行路径。检查数据获取、字段传递和日志调用，并增加或运行相关 V1 测试。
+涉及 R3 log prob 分解时，权重时点、抽样范围、Actor 通信开销和回归用例见 [V1 R3 分解说明](docs/advance/r3_logprob_decomposition_zh.md)。
+
+### 历史实验与排障
+
+分析实验、性能或训练异常时，先从[实验知识索引](docs/reports/experiment_index.md)按现象查相关报告，
+结合当前代码、配置和日志复核，区分已验证结论与历史假设。可复用的新结论和证据链接补到该索引。
+提交实验或查日志前仍须先读下方训练指南。
+
+### 目录归属与脚本/资产规范
+
+- **训练脚本先定模型、再定场景**：Qwen3.5 主力入口与超参脚本统一放在 `scripts/hope/qwen35/` 并复用 `run_qwen35.sh`；不要在旧任务子目录下复制同名副本。
+- **运行期资产与报告解耦**：离线选参配置、缓存钩子和环境补丁（如 FLA kernel JSON、Triton 持久缓存、`vllm*.patch`）放在 `scripts/hope/runtime_cache/` 等运行期目录；训练脚本严禁反向引用 `docs/reports/` 或 `output/`。
+- **数据集归入 `data/` 并附说明**：正式训练/评测集（含 `reward_profiling.py` 产出的定稿 parquet）放到 `data/<name>/`，并附 `README.md` 说明源数据、过滤与排序差异；`output/` 仅存单次实验日志与运行产物。
+- **诊断脚本与报告集中存放**：离线分析与微基准脚本归入 `scripts/analysis/`（不要散落在仓库根目录或 `scripts/` 顶层）；实验报告与排障记录统一放到 `docs/reports/` 并登记到 `docs/reports/experiment_index.md`。
+- **保持工作区整洁**：生成的 `.hope`、根目录 `config.yaml` 等临时产物不入库；`verl/` 核心特性完成 CPU 单测后按 feature 及时分批提交，未做过实验的探索环境先保留在提交之外。
+
+#### 刷新实验目录
+
+共享盘上的[输出目录](output/README.md)可按任务、月份和作业 ID 查找。
+新增实验目录或更新 `output` 下的 Markdown 报告后，在仓库根目录运行以下命令刷新目录。
+
+```bash
+.venv/bin/python scripts/hope/index_output.py
+```
 
 ### Commit messages
 
@@ -111,7 +135,10 @@ change and explain why**.
 
 - **Training environment (launch & logs)**:
   [`scripts/hope/CLAUDE.md`](scripts/hope/CLAUDE.md)
-  — 脚本入口、远程执行模型、`log_rank0.log` 位置、调试约束。debug 训练/日志问题前先读它。
+  — 提交实验或排查训练日志前先读此指南。
+  用户要求提交实验时，直接运行 `run_afo xxx.sh 2`，默认双机并使用 `run_afo` 的默认队列。
+  用户指定了机器数或队列，就按指定值提交。指定队列时用
+  `run_afo xxx.sh --queue <队列> --num-workers <机器数>`，未指定机器数时填 `2`。
 
 ## Acknowledgements
 

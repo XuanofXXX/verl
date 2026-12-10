@@ -179,20 +179,20 @@ uv --no-config pip install --python "${VERL_PYTHON}" \
 
 ## 5. 共享缓存与多进程编译
 
-`env.sh` 为 shell 工具设置共享下载路径和进程独立运行缓存；恢复脚本还在 `.venv` 安装以下文件，使直接调用 `.venv/bin/python` 的 worker 同样生效：
+本 checkout 的 `.venv` 默认将 Triton 编译产物和启用落盘的 autotune 结果写到仓库根目录的 `.cache/triton/`。路径与启动目录、PID、节点名无关。新 Python 进程自动生效，已运行的 worker 保持原设置。Git 和 Ray 打包均排除 `.cache/`。
 
-```text
-.venv/lib/python3.12/site-packages/00_verl_shared_cache_defaults.pth
-.venv/lib/python3.12/site-packages/_verl_shared_cache_defaults.py
+原生环境通过 `00_verl_shared_cache_defaults.pth` 加载 `_verl_shared_cache_defaults.py`。仓库的 `00_verl_persistent_triton.pth` 排在它前面，先保存调用方的目录，再执行原钩子并单独设置 Triton。原生恢复脚本只安装原钩子。新建、移动或重建虚拟环境后，在仓库根目录执行以下命令安装和验证附加钩子。
+
+```bash
+bash scripts/hope/runtime_cache/install.sh
+.venv/bin/python -B scripts/hope/runtime_cache/verify_triton_cache.py
+.venv/bin/python -c 'import triton; print(triton.knobs.cache.dir, triton.knobs.cache.manager_class)'
 ```
 
-启动钩子保留共享盘上的 uv 包缓存、Python 安装目录、Torch 下载缓存和 Hugging Face 下载缓存，避免每个 worker 重复下载模型或依赖。已安装的 FlashInfer cubin 仍读取永久包目录。
-
-运行时缓存默认使用 `code/verl/.cache/runtime/verl-runtime-cache-<uid>-<hostname>-<pid>-<随机后缀>/`（相对共享根目录），包括 XDG 默认缓存、Triton、TorchInductor、Torch extensions、FlashInfer workspace、TileLang、CUDA、vLLM 和 Numba。`TILELANG_TMP_DIR` 也指向该目录。每次启动 Python 都重新计算路径，覆盖继承的运行缓存变量；无需 `VERL_ISOLATE_TRITON_CACHE=1`。随机后缀防止 PID 被复用后读到旧缓存。这里的隔离单位是每次 Python 启动；直接 `fork` 且不重新启动解释器的子进程仍继承父进程状态。
-
-此前仅隔离 Triton：并发预热在 DolphinFS 上替换文件时可触发读取 `FileNotFoundError`，已用 8 进程真实 Triton 编译和独立文件替换测试复现。2026-10-30 的 Qwen3.5 运行又在共享 TorchInductor 缓存读取 `.kernel_perf` 时失败，因此扩展到上述运行缓存。源码和编译参数的哈希匹配只决定缓存键，不能保证文件并发读写安全。
-
-当前 `.venv`、`${VERL_STACK}/shared_cache_defaults.py` 恢复源文件和 `env.sh` 已同步。`env.sh` 为 shell 工具创建独立目录，Python 启动钩子为新解释器分配自己的目录。每进程目录会增加重复编译和共享盘占用，缓存不会在进程退出时自动删除，也不跨 Python 启动复用。该位置仍在 DolphinFS 上，仅换目录不能保证解决文件系统可见性问题；保留进程隔离以避免不同 worker 写入相同文件。根目录 `.rayignore` 及两份 Ray runtime env 均排除 `/.cache/`，防止提交任务时打包缓存。旧共享缓存保留；已运行的 worker 不受修改影响，下次重新启动后生效。
+- 显式设置的 `TRITON_CACHE_DIR` 和 `TRITON_CACHE_MANAGER` 优先。原生 `env.sh`、旧 worker 和 ALFWorld 自动生成的临时目录会被识别并切换到仓库默认值。诊断脚本自选目录仍可隔离。旧脚本里的 `VERL_ISOLATE_TRITON_CACHE` 不控制这个钩子。以 worker 进程内实际路径为准，vLLM 的编译后端仍可能在启动后重定向到自己的目录。
+- DolphinFS 曾在多进程替换同一文件时出现 FileNotFoundError。默认目录使用[共享文件写入实现](../../scripts/hope/runtime_cache/_verl_triton_files.py)，写完临时文件并关闭后用硬链接发布，已存在的文件保持不变。并发冷启动仍可能重复编译。更换文件系统需确认支持硬链接。只与可信进程共享可执行编译缓存。若缓存损坏或需要强制重新调优，可显式选择空目录。不要在运行中清理或直接搬移缓存，部分索引含绝对路径。
+- uv、Torch、Hugging Face 下载路径保持共享。TorchInductor 曾在共享读取 .kernel_perf 时失败，继续沿用原生隔离。XDG、Torch extensions、FlashInfer、TileLang、CUDA、vLLM、Numba 同样沿用原钩子。当前安装版在 /tmp 按进程建目录，外部恢复源使用仓库 .cache/runtime。设置 VERL_SKIP_RUNTIME_CACHE_ISOLATION=1 会跳过原钩子的这部分隔离。
+- 如需恢复原生行为，移走本 checkout 的 `.venv/lib/python3.12/site-packages/00_verl_persistent_triton.pth`，从未继承自定义管理器的 shell 重启。无需删除缓存。实测见 [A100 缓存验证](../reports/fla-a100-1204/README.md)。
 
 本地 Ray 的 IPC 临时目录使用短路径 `/tmp/ling3-ray-<uid>-<pid>`，避免共享盘长路径超出 Unix socket 路径限制。
 

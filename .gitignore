@@ -6,6 +6,7 @@
 **/outputs
 **/output
 data/
+!/verl/trainer/config/data/
 **/playground
 **/wandb
 
@@ -161,3 +162,9 @@ runs/
 /output_hmart
 /route_data_multi/
 /benchmark/terminal-bench-2/
+
+# Generated HOPE job files, root config dumps, and workspace outputs
+*.hope
+!/scripts/hope/template.hope
+/config.yaml
+/verl_workspace/
