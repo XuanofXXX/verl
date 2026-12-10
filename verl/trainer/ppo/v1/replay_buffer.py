@@ -164,6 +164,7 @@ class ReplayBuffer:
         self.fail_on_rollout_error = bool(sampler_kwargs.get("fail_on_rollout_error", False))
         self.poll_interval = poll_interval
         self.refill_fn = refill_fn
+        self.math_curriculum = None
         self.filter_groups_metric = filter_groups_metric
         self.train_batch_size = train_batch_size
         self.gen_batch_size = gen_batch_size
@@ -276,6 +277,8 @@ class ReplayBuffer:
         for status_keys in (self.pending_keys, self.running_keys, self.finished_keys, self.failure_keys):
             status_keys[partition_id].difference_update(uids)
         for uid in uids:
+            if partition_id == "train" and self.math_curriculum is not None:
+                self.math_curriculum.pending.pop(uid, None)
             self.prompt_global_steps[partition_id].pop(uid, None)
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
@@ -300,11 +303,15 @@ class ReplayBuffer:
         metrics_by_uid: dict[str, list[float]] = defaultdict(list)
         missing_metric_uids = new_finished_uids - {key.split("_")[0] for key in trajectory_keys}
 
+        curriculum = self.math_curriculum
         if trajectory_keys:
+            fields = ["rm_scores"] if use_canonical_reward else ["extra_fields"]
+            if curriculum is not None:
+                fields.append("extra_fields")
             data = tq.kv_batch_get(
                 keys=trajectory_keys,
                 partition_id=partition_id,
-                select_fields=["rm_scores"] if use_canonical_reward else ["extra_fields"],
+                select_fields=fields,
             )
             metric_data = list(data["rm_scores"] if use_canonical_reward else data["extra_fields"])
         else:
@@ -328,6 +335,14 @@ class ReplayBuffer:
                 f"{sorted(missing_metric_uids)[:5]}"
             )
 
+        if curriculum is not None and trajectory_keys:
+            accuracy = defaultdict(list)
+            for key, extra in zip(trajectory_keys, data["extra_fields"], strict=True):
+                info = getattr(extra, "data", extra).get("reward_extra_info", {})
+                accuracy[key.split("_")[0]].append(info.get("acc"))
+            for uid in new_finished_uids:
+                curriculum.observe(uid, metrics_by_uid[uid], accuracy[uid])
+
         for uid in new_finished_uids:
             values = metrics_by_uid[uid]
             classification_cache[uid] = float(values[0]) if len(values) > 1 and float(np.std(values)) == 0.0 else None
@@ -343,9 +358,12 @@ class ReplayBuffer:
             self._filter_budget_step[partition_id] = global_steps
             self._filtered_prompts_per_step[partition_id] = 0
         remaining = self.max_filtered_prompts_per_step - self._filtered_prompts_per_step[partition_id]
+        if remaining <= 0 and self.math_curriculum is None:
+            return set(), Counter()
+        # Even after the eviction cap, finished groups must update future prompt selection.
+        dapo_uids, dapo_counts = self._dapo_filtered_keys(partition_id)
         if remaining <= 0:
             return set(), Counter()
-        dapo_uids, dapo_counts = self._dapo_filtered_keys(partition_id)
         if len(dapo_uids) <= remaining:
             return dapo_uids, dapo_counts
         # Stable selection keeps repeated availability checks consistent before eviction.

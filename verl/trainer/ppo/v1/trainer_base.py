@@ -83,6 +83,7 @@ from verl.trainer.ppo.utils import (
     need_reference_policy,
     need_teacher_policy,
 )
+from verl.trainer.ppo.v1.math_curriculum import MathCurriculum
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
 from verl.utils import tensordict_utils as tu
@@ -570,6 +571,8 @@ class PPOTrainer(ABC):
 
                 self._start_profiling()
                 batch = self.step(metrics, self.timing_raw)
+                if isinstance(getattr(self, "train_dataloader", None), MathCurriculum):
+                    metrics.update(self.train_dataloader.step_metrics())
                 self._stop_profiling()
 
                 # Drain the previous policy before either snapshotting TQ or publishing new weights.
@@ -901,14 +904,33 @@ class PPOTrainer(ABC):
 
         # use gen_batch_size as the batch size for the dataloader if set, otherwise use train_batch_size
         gen_batch_size = self.config.data.get("gen_batch_size", None) or self.config.data.train_batch_size
-        self.train_dataloader = StatefulDataLoader(
-            dataset=self.train_dataset,
-            batch_size=gen_batch_size,
-            num_workers=self.config.data["dataloader_num_workers"],
-            drop_last=True,
-            collate_fn=collate_fn,
-            sampler=create_rl_sampler(self.config.data, self.train_dataset),
-        )
+        curriculum = self.config.trainer.v1.sampler.sampler_kwargs.get("math_curriculum")
+        if curriculum is not None:
+            if (
+                type(self.replay_buffer) not in (ReplayBuffer, ReplayBufferAsync)
+                or self.replay_buffer.filter_groups_metric != "reward"
+            ):
+                raise ValueError(
+                    "Math curriculum requires the built-in V1 replay buffer and filter_groups.metric=reward"
+                )
+            if self.config.data.get("shuffle", False):
+                raise ValueError("Set data.shuffle=false to preserve the ranked first pass")
+            self.train_dataloader = MathCurriculum(
+                self.train_dataset,
+                n=self.config.actor_rollout_ref.rollout.n,
+                seed=self.config.data.get("seed") or 0,
+                **curriculum,
+            )
+            self.replay_buffer.math_curriculum = self.train_dataloader
+        else:
+            self.train_dataloader = StatefulDataLoader(
+                dataset=self.train_dataset,
+                batch_size=gen_batch_size,
+                num_workers=self.config.data["dataloader_num_workers"],
+                drop_last=True,
+                collate_fn=collate_fn,
+                sampler=create_rl_sampler(self.config.data, self.train_dataset),
+            )
         self.train_dataloader_it = None
         self.val_dataloader = StatefulDataLoader(
             dataset=self.val_dataset,
@@ -1057,6 +1079,8 @@ class PPOTrainer(ABC):
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
+        elif isinstance(self.train_dataloader, MathCurriculum):
+            raise FileNotFoundError(f"Missing math curriculum state at {dataloader_local_path}")
         else:
             logger.warning(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
 
@@ -1684,7 +1708,10 @@ class PPOTrainer(ABC):
             self.train_dataloader_it = iter(self.train_dataloader)
             batch_dict = next(self.train_dataloader_it)
 
-        batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
+        if not isinstance(self.train_dataloader, MathCurriculum):
+            batch_dict["uid"] = np.array(
+                [str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object
+            )
         return tu.get_tensordict(batch_dict)
 
     def _next_train_batch(self, num_prompts: int | None = None) -> TensorDict:
