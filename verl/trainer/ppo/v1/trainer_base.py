@@ -1739,6 +1739,13 @@ class PPOTrainer(ABC):
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
         actor_config = self.config.actor_rollout_ref.actor
+        replay_cfg = actor_config.megatron.router_replay if actor_config.strategy == "megatron" else {}
+        margin_mode = replay_cfg.get("mode") == "R2.5"
+        locked = margin_mode and replay_cfg.get("lock_old", False)
+        if margin_mode and (
+            bypass_recomputing_logprobs or not self.config.actor_rollout_ref.rollout.enable_rollout_routing_replay
+        ):
+            raise ValueError("R2.5 requires rollout routing capture and bypass_mode=false")
         rspo_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
             "rspo_enabled", False
         )
@@ -1783,13 +1790,31 @@ class PPOTrainer(ABC):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
-        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
+        # Sampler top-k is only needed for the score-centering gradient.
+        # Old log-probs are ordinary sampled-token log-probs. Avoid fetching
+        # and microbatch-copying these large tensors on every CP/PP rank.
+        previous_exclusions = batch.extra_info.get("tq_exclude_fields")
+        batch.extra_info["tq_exclude_fields"] = list(
+            dict.fromkeys([*(previous_exclusions or ()), "sc_topk_ids", "sc_topk_logprobs"])
+        )
+        try:
+            old_batch = batch
+            if margin_mode:
+                old_batch = copy(batch)
+                if batch.fields is not None:
+                    old_batch.fields = list(dict.fromkeys([*batch.fields, "routed_experts"]))
+            output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(old_batch)
+        finally:
+            if previous_exclusions is None:
+                batch.extra_info.pop("tq_exclude_fields", None)
+            else:
+                batch.extra_info["tq_exclude_fields"] = previous_exclusions
         assert len(output) == len(batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
         if router_reference_enabled:
             fields.append("old_router_probs")
-        if drift_metric_enabled or router_reference_enabled:
+        if (drift_metric_enabled or router_reference_enabled) and not locked:
             fields.append("old_native_experts")
         if reweight_enabled:
             fields.append("routing_system_delta")
@@ -1803,13 +1828,19 @@ class PPOTrainer(ABC):
         output_fields = ["old_log_probs", "entropy"]
         if router_reference_enabled:
             output_fields.append("old_router_probs")
-        if drift_metric_enabled or router_reference_enabled:
+        if (drift_metric_enabled or router_reference_enabled) and not locked:
             output_fields.append("old_native_experts")
         if reweight_enabled:
             output_fields.append("routing_system_delta")
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=data.select(*output_fields))
 
-        data = DataProto(batch=data.to_padded_tensor())
+        # Router references have already been stored for the actor update.
+        # Logging only consumes token scalars; padding [tokens, layers, topk]
+        # references here would allocate another multi-GB copy in the driver.
+        metric_fields = ["old_log_probs", "entropy", "response_mask"]
+        if self.config.actor_rollout_ref.rollout.calculate_log_probs:
+            metric_fields.extend(["responses", "rollout_log_probs"])
+        data = DataProto(batch=data.select(*metric_fields).to_padded_tensor())
 
         # 3. calculate actor entroy metrics
         actor_config = self.config.actor_rollout_ref.actor
@@ -1832,15 +1863,13 @@ class PPOTrainer(ABC):
             # Match DataProto.concat's dict-of-lists format before reduction.
             if isinstance(worker_metrics, list):
                 worker_metrics = list_of_dict_to_dict_of_list(worker_metrics)
-            old_log_prob_metrics.update(
-                reduce_metrics(
-                    {
-                        numeric_router_metric_name(key): value
-                        for key, value in worker_metrics.items()
-                        if key.startswith(ROUTER_METRIC_PREFIXES)
-                    }
-                )
-            )
+            router_metrics = {}
+            for key, value in worker_metrics.items():
+                if key.startswith("r2_5/"):
+                    router_metrics["r2_5/old_" + key.removeprefix("r2_5/")] = value
+                elif key.startswith(ROUTER_METRIC_PREFIXES):
+                    router_metrics[numeric_router_metric_name(key)] = value
+            old_log_prob_metrics.update(reduce_metrics(router_metrics))
         metrics.update(old_log_prob_metrics)
 
         # 4. calculate rollout vs actor logprobs diff
@@ -2015,11 +2044,27 @@ class PPOTrainer(ABC):
         batch.extra_info.update(extra_info)
 
         actor_batch = batch
+        actor = self.config.actor_rollout_ref.actor
+        replay_cfg = actor.megatron.router_replay if actor.strategy == "megatron" else {}
+        margin_mode = replay_cfg.get("mode") == "R2.5"
+        if margin_mode:
+            actor_batch = copy(batch)
+            actor_batch.extra_info = dict(batch.extra_info)
+            locked = replay_cfg.get("lock_old", False)
+            field = "r25_old_experts" if locked else "routed_experts"
+            if batch.fields is not None:
+                actor_batch.fields = list(dict.fromkeys([*batch.fields, field]))
+            if locked:
+                actor_batch.extra_info["tq_exclude_fields"] = [
+                    *batch.extra_info.get("tq_exclude_fields", ()),
+                    "routed_experts",
+                ]
         target = getattr(self, "actor_nsys_target", None)
         if target is not None and target == (self.global_steps, self.local_trigger_step):
             # Keep the one-shot capture label off metadata reused outside this Actor dispatch.
-            actor_batch = copy(batch)
-            actor_batch.extra_info = dict(batch.extra_info)
+            if actor_batch is batch:
+                actor_batch = copy(batch)
+                actor_batch.extra_info = dict(batch.extra_info)
             actor_batch.extra_info["actor_nsys_label"] = f"step={self.global_steps} local={self.local_trigger_step}"
         output: TensorDict = self.actor_rollout_wg.update_actor(actor_batch)
 

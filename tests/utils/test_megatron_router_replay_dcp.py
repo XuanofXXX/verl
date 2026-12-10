@@ -80,6 +80,12 @@ def test_router_record_and_replay_use_dynamic_cp_size(monkeypatch):
 
     assert calls == [2, 2, 2]
     torch.testing.assert_close(target["indices"], torch.tensor([[1], [2]]))
+    # Non-leaders must still execute restoration collectives, but retain no CPU map.
+    calls.clear()
+    discarded = []
+    router_utils.merge_router_topk_indices(None, input_ids, discarded, config, local_cp_size=2, retain=False)
+    assert calls == [2, 2]
+    assert discarded == []
 
 
 def test_r3_alignment_mask_and_dcp_collection():
@@ -108,25 +114,24 @@ def test_r3_alignment_mask_and_dcp_collection():
     assert [part.shape[0] for part in losses[1]["model_output"]["routed_experts"].unbind()] == [3]
 
 
-def test_pp_gather_normalizes_nested_routes_to_cpu(monkeypatch):
-    # The nested branch rides all_gather_object, which pickles the tensor, so int16
-    # needs no uint8 reinterpretation here.
+def test_pp_gather_delegates_nested_routes_to_bounded_collector(monkeypatch):
+    import verl.utils.megatron.router_map_gather as collector
+
     local = _nested([torch.tensor([[[1]], [[2]]], dtype=torch.int16)])
-    remote = _nested([torch.tensor([[[3]], [[4]]], dtype=torch.int16)])
-    monkeypatch.setattr(router_utils.mpu, "get_pipeline_model_parallel_group", lambda: object())
+    expected = _nested([torch.tensor([[[1], [3]], [[2], [4]]], dtype=torch.int16)])
+    group = object()
+    monkeypatch.setattr(router_utils.mpu, "get_pipeline_model_parallel_group", lambda: group)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda _group: 2)
 
-    def fake_all_gather(output, value, _group):
-        assert value.device.type == "cpu"
-        output[:] = [value, remote]
+    def collect(value, pp_group, device, *, layer_counts_by_stage):
+        assert value is local
+        assert pp_group is group
+        assert layer_counts_by_stage is None
+        return expected
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather)
+    monkeypatch.setattr(collector, "gather_nested_router_maps", collect)
     config = SimpleNamespace(pipeline_model_parallel_size=2, virtual_pipeline_model_parallel_size=None)
-    routes = router_utils.pp_gather(local, config)
-
-    assert routes.device.type == "cpu"
-    assert routes.dtype == torch.int16
-    assert [part.tolist() for part in routes.unbind()] == [[[[1], [3]], [[2], [4]]]]
+    assert router_utils.pp_gather(local, config) is expected
 
 
 def test_pp_gather_supports_zero_layer_bshd_stage(monkeypatch):
@@ -166,3 +171,34 @@ def test_reorder_and_merge_vpp_layers_keeps_dense_chunk_placeholder(monkeypatch)
 
     assert routes.shape == moe_chunk.shape
     torch.testing.assert_close(routes, moe_chunk)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_probability_capture_restores_on_all_ranks_but_only_retains_on_leader(monkeypatch, retain):
+    router = SimpleNamespace(recorded_topk_probs=torch.tensor([[0.25, 0.75], [0.5, 0.5]]))
+    monkeypatch.setattr(router_utils.RouterReplayHelper, "get_micro_batch_router_list", lambda *_: [router])
+    calls = []
+    expected = _nested([router.recorded_topk_probs.unsqueeze(1)])
+
+    def restore(values, input_ids, config, cp):
+        calls.append(cp)
+        return expected
+
+    monkeypatch.setattr(router_utils, "restore_router_token_values", restore)
+    result = []
+    router_utils.merge_router_topk_probs(_nested([torch.arange(2)]), result, object(), local_cp_size=8, retain=retain)
+    assert calls == [8]
+    assert len(result) == int(retain)
+    if retain:
+        torch.testing.assert_close(result[0].values(), expected.values())
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("cp,tp", [(0, 0), (1, 0), (0, 1), (7, 1)])
+def test_static_router_cache_has_one_owner_and_dcp_keeps_all_owners(monkeypatch, dynamic, cp, tp):
+    from verl.workers.engine.megatron.transformer_impl import MegatronEngine
+
+    monkeypatch.setattr(router_utils.mpu, "get_context_parallel_rank", lambda: cp)
+    monkeypatch.setattr(router_utils.mpu, "get_tensor_model_parallel_rank", lambda: tp)
+    engine = SimpleNamespace(engine_config=SimpleNamespace(dynamic_context_parallel=dynamic))
+    assert MegatronEngine._should_retain_router_maps(engine) == (dynamic or (cp == 0 and tp == 0))

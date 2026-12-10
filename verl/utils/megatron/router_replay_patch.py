@@ -16,6 +16,7 @@ import logging
 import math
 import types
 import warnings
+from collections import deque
 from contextlib import contextmanager
 from enum import Enum
 from functools import wraps
@@ -83,83 +84,125 @@ class _DriftAccumulator:
         self.reset()
 
     def reset(self):
-        """Zero the counters; ``layer_idx`` is set per micro-batch and kept."""
-        self.total = 0
-        self.exact_match = 0
-        self.overlap_sum = 0.0
-        self.topk_regret_sum = 0.0
-        self.topk_regret_sq_sum = 0.0
-        self.topk_regret_absmax = 0.0
-        self.topk_regret_max = float("-inf")
-        self.topk_regret_min = float("inf")
-        self.mismatch_tokens = 0
+        self.sums = self.maximum = self.minimum = None
         self.mismatch_masks: list[torch.Tensor] = []
         self.topk = 0
 
-    def record(self, rollout_indices: torch.Tensor, actor_indices: torch.Tensor, logits: torch.Tensor):
-        """Compare two top-k expert sets for this layer.
+    @property
+    def total(self):
+        return self.sums[0] if self.sums is not None else 0
 
-        Args:
-            rollout_indices: [num_tokens, topk] expert ids from the rollout
-                pass (vLLM for the aggregate accumulator, Megatron-native
-                under π_old for the policy accumulator).
-            actor_indices: [num_tokens, topk] expert ids Megatron chooses in
-                this forward.
-            logits: [num_tokens, num_experts] pre-softmax Actor router logits.
-        """
-        num_tokens = rollout_indices.shape[0]
-        topk = rollout_indices.shape[1]
-        self.topk = topk
+    @property
+    def exact_match(self):
+        return self.sums[1] if self.sums is not None else 0
 
-        # Exact match: order-invariant set comparison via sorted indices.
-        rollout_sorted = rollout_indices.sort(dim=1).values
-        actor_sorted = actor_indices.sort(dim=1).values
-        set_equal = (rollout_sorted == actor_sorted).all(dim=1)
-        self.total += num_tokens
-        self.exact_match += int(set_equal.sum().item())
+    @torch.no_grad()
+    def record(self, rollout_indices, actor_indices, logits, valid):
+        """Keep full token positions aligned across layers, including masked rows."""
+        self.topk = rollout_indices.shape[1]
+        exact = (rollout_indices.sort(1).values == actor_indices.sort(1).values).all(1)
+        overlap = (rollout_indices.unsqueeze(2) == actor_indices.unsqueeze(1)).any(2).sum(1)
+        mismatch = valid & ~exact
+        self.mismatch_masks.append(mismatch)
+        if not valid.numel():
+            return
+        # Shared experts cancel. Gather before promoting to avoid copying all logits.
+        safe = rollout_indices.masked_fill(~valid[:, None], 0)
+        gap = logits.gather(1, actor_indices).float().sum(1) - logits.gather(1, safe).float().sum(1)
+        regret = (gap / (self.topk - overlap).clamp_min(1)).masked_fill(~mismatch, 0)
+        dtype = torch.float64 if logits.device.type in ("cpu", "cuda") else torch.float32
+        sums = torch.stack(
+            [
+                valid.sum().to(dtype),
+                (valid & exact).sum(),
+                overlap.masked_fill(~valid, 0).sum(),
+                mismatch.sum(),
+                regret.sum(),
+                regret.square().sum(),
+            ]
+        )
+        maximum = regret.masked_fill(~mismatch, -torch.inf).amax()
+        minimum = regret.masked_fill(~mismatch, torch.inf).amin()
+        if self.sums is None:
+            self.sums, self.maximum, self.minimum = sums, maximum, minimum
+        else:
+            self.sums.add_(sums)
+            self.maximum = torch.maximum(self.maximum, maximum)
+            self.minimum = torch.minimum(self.minimum, minimum)
 
-        # Overlap: for each token, how many experts appear in both sets.
-        # [num_tokens, topk, 1] == [num_tokens, 1, topk] -> any(dim=2) -> sum(dim=1)
-        overlap = (rollout_indices.unsqueeze(2) == actor_indices.unsqueeze(1)).any(dim=2).sum(dim=1)
-        self.overlap_sum += float(overlap.sum().item())
+    @staticmethod
+    def pack(accumulators, num_layers, *, device, dtype):
+        """Return fixed-size counters even on empty CP shards and dense PP stages."""
+        rows = torch.zeros((num_layers + 1, 6), device=device, dtype=dtype)
+        maxima = rows.new_full((2,), -torch.inf)
+        minima = rows.new_full((1,), torch.inf)
+        active = [a for a in accumulators if a.sums is not None]
+        maxima[1].fill_(max((a.topk for a in active), default=0))
+        if active:
+            rows[0] = torch.stack([a.sums for a in active]).sum(0)
+            maxima[0] = torch.stack([a.maximum for a in active]).amax()
+            minima[0] = torch.stack([a.minimum for a in active]).amin()
+            for acc in active:
+                if acc.layer_idx is not None:
+                    rows[1 + acc.layer_idx].add_(acc.sums)
 
-        # Actor-side TopK Regret. For a mismatch, A=S_mu\S_pi and
-        # B=S_pi\S_mu have the same cardinality r. Record
-        # (sum_B z_pi - sum_A z_pi) / r using *pre-softmax logits*.
-        # Shared experts cancel, so the top-k logit-sum difference below is
-        # equivalent without materializing A and B.
-        mismatch = ~set_equal
-        mismatch_tokens = int(mismatch.sum().item())
-        # Keep the per-forward mismatch mask until the batch finishes so we
-        # can determine each token's first mismatching MoE layer.
-        self.mismatch_masks.append(mismatch.detach())
-        if mismatch_tokens:
-            logits_f = logits.float()
-            regret = (logits_f.gather(1, actor_indices).sum(dim=1) - logits_f.gather(1, rollout_indices).sum(dim=1)) / (
-                topk - overlap
-            ).clamp_min(1)
-            self.topk_regret_sum += float(regret[mismatch].sum().item())
-            mismatch_regret = regret[mismatch]
-            self.topk_regret_sq_sum += float(mismatch_regret.square().sum().item())
-            self.topk_regret_absmax = max(self.topk_regret_absmax, float(mismatch_regret.abs().max().item()))
-            self.topk_regret_max = max(self.topk_regret_max, float(mismatch_regret.max().item()))
-            self.topk_regret_min = min(self.topk_regret_min, float(mismatch_regret.min().item()))
-            self.mismatch_tokens += mismatch_tokens
+        # First mismatch is stage-local for PP > 1. The final bucket absorbs
+        # matching and masked tokens without compacting a CUDA tensor.
+        hist = torch.zeros(num_layers + 1, device=device, dtype=torch.long)
+        if active and all(a.layer_idx is not None for a in active):
+            layers = sorted(active, key=lambda a: a.layer_idx, reverse=True)
+            for masks in zip(*(a.mismatch_masks for a in layers), strict=False):
+                if any(m.shape != masks[0].shape for m in masks):
+                    continue
+                first = torch.full_like(masks[0], num_layers, dtype=torch.long)
+                for acc, mask in zip(layers, masks, strict=True):
+                    first.masked_fill_(mask, acc.layer_idx)
+                hist.scatter_add_(0, first, torch.ones_like(first))
+        return rows, hist[:-1].to(dtype), maxima, minima
 
-    def stats(self) -> dict:
-        """Return the accumulated counters (does not reset)."""
-        return {
-            "total": self.total,
-            "exact_match": self.exact_match,
-            "overlap_sum": self.overlap_sum,
-            "topk_regret_sum": self.topk_regret_sum,
-            "topk_regret_sq_sum": self.topk_regret_sq_sum,
-            "topk_regret_absmax": self.topk_regret_absmax,
-            "topk_regret_max": self.topk_regret_max,
-            "topk_regret_min": self.topk_regret_min,
-            "mismatch_tokens": self.mismatch_tokens,
-            "topk": self.topk,
-        }
+    @staticmethod
+    def unpack(rows, hist, maxima, minima):
+        """Decode CPU counters after reduction. Derive redundant moments locally."""
+
+        def layer_stats(row):
+            return dict(
+                total=int(row[0]),
+                exact_match=int(row[1]),
+                overlap_sum=row[2],
+                mismatch_tokens=int(row[3]),
+                topk_regret_sum=row[4],
+            )
+
+        total, *layers = rows.tolist()
+        stats = layer_stats(total)
+        maximum, topk = maxima.tolist()
+        minimum = minima.item()
+        counts = {i: int(n) for i, n in enumerate(hist.tolist()) if n}
+        stats.update(
+            topk=int(topk) if stats["total"] else 0,
+            topk_regret_sq_sum=total[5],
+            topk_regret_absmax=max(abs(maximum), abs(minimum)) if stats["mismatch_tokens"] else 0.0,
+            topk_regret_max=maximum,
+            topk_regret_min=minimum,
+            first_mismatch_layer_counts=counts,
+            first_mismatch_tokens=sum(counts.values()),
+            first_mismatch_layer_sum=sum(i * n for i, n in counts.items()),
+            per_layer={i: layer_stats(row) for i, row in enumerate(layers) if row[0]},
+        )
+        return stats
+
+    def stats(self):
+        """Export one layer on explicit request, outside the router hot path."""
+        stats = _local_drift_stats([self])
+        return {k: v for k, v in stats.items() if k != "per_layer" and not k.startswith("first_mismatch")}
+
+
+def _local_drift_stats(accumulators):
+    num_layers = max((a.layer_idx for a in accumulators if a.layer_idx is not None), default=-1) + 1
+    device = next((a.sums.device for a in accumulators if a.sums is not None), torch.device("cpu"))
+    dtype = torch.float64 if device.type in ("cpu", "cuda") else torch.float32
+    packed = _DriftAccumulator.pack(accumulators, num_layers, device=device, dtype=dtype)
+    return _DriftAccumulator.unpack(*(t.cpu() for t in packed))
 
 
 class RouterReplay:
@@ -204,6 +247,10 @@ class RouterReplay:
 
     def __init__(self):
         """Initializes a RouterReplay instance for a specific layer."""
+        self.use_native_routing = False  # Layer-selective R3, also honored during recomputation.
+        self.replay_margin = None
+        self.record_selected = False
+        self.margin_stats = None
         self.target_topk_idx = None  # For replay
         self.target_replay_mask = None
         self.recorded_topk_idx = None  # For recording
@@ -212,10 +259,11 @@ class RouterReplay:
         self.target_topk_probs = None  # [local_router_tokens, topk]
         self.recorded_topk_probs = None  # Probabilities captured in the old-policy pass
         self.router_replay_action = None  # Router replay action for this layer
-        self.replay_backward_list = []  # List of tensors for backward pass replay
-        self.replay_backward_mask_list = []
+        self.replay_backward_list = deque()
+        self.cache_backward_routes = True
         # --- Route drift metric accumulators (REPLAY_FORWARD only) ---
         self.drift_metric_enabled = False
+        self.router_logit_metrics_enabled = False
         # Record the native top-k of the old-logprob (rollout-weight) pass
         # as the π_old policy-drift baseline.
         self.native_baseline_capture_enabled = False
@@ -247,7 +295,6 @@ class RouterReplay:
         # ``old_native_experts`` by the old-logprob pass.
         self.native_baseline_idx: torch.Tensor | None = None
         self._drift_shape_warning_emitted = False
-        self.replay_backward_mask_list = []
         RouterReplay.router_instances.append(self)
 
     def _record_drift(
@@ -257,6 +304,7 @@ class RouterReplay:
         logits: torch.Tensor,
         baseline_indices: torch.Tensor | None = None,
         score_function: str = "softmax",
+        valid: torch.Tensor | None = None,
     ):
         """Compare vLLM's routing with Megatron's native top-k for this layer.
 
@@ -272,13 +320,16 @@ class RouterReplay:
             native_indices: [num_tokens, topk] expert ids Megatron would choose.
             logits: [num_tokens, num_experts] pre-softmax Actor router logits.
             baseline_indices: [num_tokens, topk] Megatron-native expert ids
-                under π_old, aligned to the same rows as ``vllm_indices``
-                (see :meth:`baseline_rows`).
+                under π_old, aligned to the same rows as ``vllm_indices``.
+            valid: Full-layout mask for genuine rollout routes.
             score_function: Actor router's pre-selection scoring function,
                 used to evaluate the two expert sets' probability mass.
         """
-        self._drift.record(vllm_indices, native_indices, logits)
-        self._router_metrics.record(logits, vllm_indices, native_indices, score_function)
+        if valid is None:
+            valid = torch.ones(logits.shape[0], dtype=torch.bool, device=logits.device)
+        self._drift.record(vllm_indices, native_indices, logits, valid)
+        if self.router_logit_metrics_enabled:
+            self._router_metrics.record(logits, vllm_indices, native_indices, score_function, valid=valid)
         if baseline_indices is None:
             return
         baseline_indices = baseline_indices.to(native_indices.device)
@@ -292,18 +343,8 @@ class RouterReplay:
                 )
                 self._drift_shape_warning_emitted = True
             return
-        self._policy_drift.record(baseline_indices, native_indices, logits)
-
-    def baseline_rows(self, valid_replay: torch.Tensor) -> torch.Tensor | None:
-        """Slice the π_old native baseline to rows with genuine rollout routes.
-
-        ``valid_replay`` masks the full micro-batch token set the same way the
-        caller slices ``vllm_indices``; the returned rows align one-to-one
-        with the already-sliced comparison inputs.
-        """
-        if self.native_baseline_idx is None or valid_replay is None:
-            return None
-        return self.native_baseline_idx.to(valid_replay.device)[valid_replay]
+        baseline_valid = valid & (baseline_indices >= 0).all(1)
+        self._policy_drift.record(baseline_indices, native_indices, logits, baseline_valid)
 
     def get_drift_stats(self) -> dict:
         """Return this layer's accumulated drift stats and reset them."""
@@ -316,8 +357,6 @@ class RouterReplay:
         """Sets the target topk indices for replay."""
         self.target_topk_idx = topk_indices
         self.target_replay_mask = replay_mask
-        self.replay_backward_list.append(topk_indices)
-        self.replay_backward_mask_list.append(replay_mask)
 
     def set_target_probs(self, topk_probs: torch.Tensor):
         """Set old-policy probabilities on the old activated experts for RSPO."""
@@ -371,8 +410,13 @@ class RouterReplay:
             if indices is None:
                 return native_topk()
         elif action == RouterReplayAction.REPLAY_BACKWARD and self.replay_backward_list:
-            indices = self.replay_backward_list.pop(0)
-            replay_mask = self.replay_backward_mask_list.pop(0)
+            indices = self.replay_backward_list.popleft()
+            if indices.shape != (scores.shape[0], topk):
+                raise RuntimeError(
+                    f"Router replay tensors are not aligned: scores={scores.shape}, cached={indices.shape}"
+                )
+            # Recompute differentiable weights, including native fallback rows.
+            return scores.gather(1, indices), indices
         else:
             return native_topk()
 
@@ -400,44 +444,77 @@ class RouterReplay:
         valid_replay = (indices >= 0).all(dim=1)
         if replay_mask is not None:
             valid_replay = valid_replay & replay_mask.to(scores.device).bool().reshape(-1)
-        original_forward = action in (RouterReplayAction.REPLAY_FORWARD, RouterReplayAction.OBSERVE)
-        need_native = (
-            action == RouterReplayAction.OBSERVE
-            or not bool(valid_replay.all())
-            or (
-                original_forward
-                and (
-                    self.drift_metric_enabled or self.regret_collection_enabled or self.native_baseline_capture_enabled
-                )
-            )
-        )
-        native_indices = None
-        if need_native:
+        # OBSERVE keeps the native autograd path during both forward and recompute.
+        # Replay uses an identical differentiable gather in both passes.
+        if action == RouterReplayAction.OBSERVE:
             native_probs, native_indices = native_topk()
-            if original_forward and self.native_baseline_capture_enabled:
-                self.record_indices(native_indices)
-
-        if original_forward and native_indices is not None:
-            logits = scores if logits_for_observe is None else logits_for_observe
+        else:
             with torch.no_grad():
-                if self.drift_metric_enabled and bool(valid_replay.any()):
-                    self._record_drift(
-                        indices[valid_replay],
-                        native_indices[valid_replay],
-                        logits[valid_replay],
-                        baseline_indices=self.baseline_rows(valid_replay),
-                        score_function=score_function,
-                    )
-                if self.routing_reweight_config is not None:
-                    self._collect_routing_reweight(logits, indices, native_indices, valid_replay)
-                elif self.regret_collection_enabled and not (self.rspo_mode or self.pinew_piold_mode):
-                    self._collect_token_signal(indices, native_indices, logits, valid_replay)
+                _, native_indices = native_topk()
+        if self.native_baseline_capture_enabled:
+            self.record_indices(native_indices)
+        logits = scores if logits_for_observe is None else logits_for_observe
+        with torch.no_grad():
+            if self.drift_metric_enabled:
+                self._record_drift(
+                    indices,
+                    native_indices,
+                    logits,
+                    baseline_indices=self.native_baseline_idx,
+                    score_function=score_function,
+                    valid=valid_replay,
+                )
+            if self.routing_reweight_config is not None:
+                self._collect_routing_reweight(logits, indices, native_indices, valid_replay)
+            elif self.regret_collection_enabled and not (self.rspo_mode or self.pinew_piold_mode):
+                self._collect_token_signal(indices, native_indices, logits, valid_replay)
 
         if action == RouterReplayAction.OBSERVE:
             return native_probs, native_indices
-        if native_indices is not None:
-            indices = torch.where(valid_replay.unsqueeze(-1), indices, native_indices)
+        if self.replay_margin is not None:
+            if score_function != "softmax" or group_topk:
+                raise ValueError("R2.5 requires ungrouped softmax routing")
+            indices = self._select_margin_routes(logits, native_indices, indices, valid_replay)
+            if self.record_selected:
+                self.record_indices(indices)
+        else:
+            indices = (
+                native_indices
+                if self.use_native_routing
+                else torch.where(valid_replay[:, None], indices, native_indices)
+            )
+        if self.cache_backward_routes:
+            self.replay_backward_list.append(indices.detach())
         return scores.gather(1, indices), indices
+
+    @torch.no_grad()
+    def _select_margin_routes(self, logits, native, rollout, valid):
+        """Bias selection only. The caller gathers unmodified scores for gate weights and gradients."""
+        safe = torch.where(valid[:, None], rollout, native)
+        selected = native
+        if self.replay_margin:
+            ranking = logits.to(dtype=torch.float32, copy=True)
+            bonus = math.log1p(self.replay_margin)
+            ranking.scatter_(1, safe, ranking.gather(1, safe) + bonus)
+            chosen = ranking.topk(native.shape[1], dim=1).indices
+            selected = torch.where(valid[:, None], chosen, native)
+        if self.drift_metric_enabled:
+            retained = (selected[:, :, None] == safe[:, None, :]).any(2).sum(1)
+            overlap = (selected[:, :, None] == native[:, None, :]).any(2).sum(1)
+            gap = logits.gather(1, native).float().sum(1) - logits.gather(1, selected).float().sum(1)
+            k = native.shape[1]
+            totals = torch.stack(
+                (
+                    valid.sum(),
+                    valid.sum() * k,
+                    (retained * valid).sum(),
+                    (overlap * valid).sum(),
+                    ((overlap < k) & valid).sum(),
+                    gap.masked_fill(~valid, 0).sum(),
+                )
+            ).double()
+            self.margin_stats = totals if self.margin_stats is None else self.margin_stats + totals
+        return selected
 
     def clear_indices(self):
         """Clears the recorded and target topk indices."""
@@ -447,8 +524,8 @@ class RouterReplay:
         self.target_topk_probs = None
         self.native_baseline_idx = None
         self.target_replay_mask = None
-        self.replay_backward_list = []
-        self.replay_backward_mask_list = []
+        self.replay_backward_list.clear()
+        self.cache_backward_routes = True
 
     def set_router_replay_action(self, router_replay_action: RouterReplayAction):
         """Sets the router replay action for this layer."""
@@ -459,9 +536,10 @@ class RouterReplay:
         self.router_replay_action = None
 
     @staticmethod
-    def set_global_router_replay_action(router_replay_action: RouterReplayAction):
+    def set_global_router_replay_action(router_replay_action: RouterReplayAction, *, cache_backward_routes=True):
         """Sets the router replay action for all router instances."""
         for router in RouterReplay.router_instances:
+            router.cache_backward_routes = cache_backward_routes
             router.set_router_replay_action(router_replay_action)
 
     @staticmethod
@@ -471,10 +549,11 @@ class RouterReplay:
             router.clear_router_replay_action()
 
     @staticmethod
-    def set_drift_metric_enabled(enabled: bool):
+    def set_drift_metric_enabled(enabled: bool, router_logit_metrics: bool = False):
         """Enable/disable drift metric recording on all router instances."""
         for router in RouterReplay.router_instances:
             router.drift_metric_enabled = enabled
+            router.router_logit_metrics_enabled = enabled and router_logit_metrics
 
     @staticmethod
     def set_native_baseline_capture_enabled(enabled: bool):
@@ -575,19 +654,14 @@ class RouterReplay:
         ``_record_drift``) for token dropout.  Sentinel/fallback rows stay at
         zero so tokens without a rollout route are never dropped.
         """
-        signal = torch.zeros(replay_indices.shape[0], dtype=torch.float32, device=replay_indices.device)
-        if not bool(valid_replay.any()):
-            self._token_regret_calls.append(signal)
-            return signal
         if self.token_dropout_mode:
-            vllm_sorted = replay_indices[valid_replay].sort(dim=1).values
-            native_sorted = native_top_indices[valid_replay].sort(dim=1).values
-            signal[valid_replay] = (~((vllm_sorted == native_sorted).all(dim=1))).float()
+            signal = (replay_indices.sort(1).values != native_top_indices.sort(1).values).any(1).float()
         else:
-            logits_f = logits[valid_replay].float()
-            native_sum = logits_f.gather(1, native_top_indices[valid_replay]).sum(dim=1)
-            rollout_sum = logits_f.gather(1, replay_indices[valid_replay]).sum(dim=1)
-            signal[valid_replay] = RouterReplay.finite_regret_or_zero((native_sum - rollout_sum).abs())
+            safe = replay_indices.masked_fill(~valid_replay[:, None], 0)
+            native_sum = logits.gather(1, native_top_indices).float().sum(1)
+            rollout_sum = logits.gather(1, safe).float().sum(1)
+            signal = RouterReplay.finite_regret_or_zero((native_sum - rollout_sum).abs())
+        signal = signal.masked_fill(~valid_replay, 0).detach()
         self._token_regret_calls.append(signal)
         return signal
 
@@ -606,12 +680,12 @@ class RouterReplay:
             anchor = native_indices if config.policy_anchor == "megatron_old" else rollout_indices
             selected = torch.zeros_like(rollout_indices, dtype=torch.float32)
             if policy:
-                selected[valid] = selected_router_log_probs(logits[valid], anchor[valid])
+                safe = anchor.masked_fill(~valid[:, None], 0)
+                selected = selected_router_log_probs(logits, safe).masked_fill(~valid[:, None], 0)
             system = torch.zeros(logits.shape[0], device=logits.device, dtype=torch.float32)
             if config.mode in {"system", "combined"}:
-                system[valid] = compute_system_routing_delta(
-                    logits[valid], native_indices[valid], rollout_indices[valid]
-                )
+                safe = rollout_indices.masked_fill(~valid[:, None], 0)
+                system = compute_system_routing_delta(logits, native_indices, safe).masked_fill(~valid, 0)
             self.record_probs(torch.cat((selected, system[:, None]), dim=-1))
         elif self.regret_collection_enabled:
             signal = torch.zeros(logits.shape[0], device=logits.device, dtype=torch.float32)
@@ -622,8 +696,10 @@ class RouterReplay:
                 old = self.target_topk_probs
                 if old is None or old.shape != rollout_indices.shape:
                     raise RuntimeError("Routing old log-probability token/top-k layout does not match routes")
-                current = selected_router_log_probs(logits[valid], anchor.to(logits.device)[valid])
-                signal[valid] = (current - old.to(logits.device).float()[valid]).abs().mean(-1)
+                anchor = anchor.to(logits.device)
+                valid = valid & (anchor >= 0).all(1)
+                current = selected_router_log_probs(logits, anchor.masked_fill(~valid[:, None], 0))
+                signal = (current - old.to(logits.device).float()).abs().mean(-1).masked_fill(~valid, 0)
             self._token_regret_calls.append(signal.detach())
 
     def _collect_rspo_signal(
@@ -638,7 +714,6 @@ class RouterReplay:
         here; the engine later averages the summed signal over MoE layers and
         applies ``exp(-delta)`` plus the configured floor.
         """
-        signal = torch.zeros(current_topk_probs.shape[0], dtype=torch.float32, device=current_topk_probs.device)
         old_topk_probs = self.target_topk_probs
         if old_topk_probs is None:
             raise RuntimeError("RSPO requires old-policy router probabilities from compute_log_prob.")
@@ -648,121 +723,36 @@ class RouterReplay:
                 "RSPO old/current router probability layouts differ: "
                 f"old={tuple(old_topk_probs.shape)}, current={tuple(current_topk_probs.shape)}."
             )
-        if bool(valid_replay.any()):
-            eps = torch.finfo(torch.float32).tiny
-            current_log = current_topk_probs[valid_replay].float().clamp_min(eps).log()
-            old_log = old_topk_probs[valid_replay].clamp_min(eps).log()
-            deviation = (current_log - old_log).abs().mean(dim=-1)
-            signal[valid_replay] = RouterReplay.finite_regret_or_zero(deviation)
-        signal = signal.detach()
+        eps = torch.finfo(torch.float32).tiny
+        current_log = current_topk_probs.detach().float().clamp_min(eps).log()
+        old_log = old_topk_probs.clamp_min(eps).log()
+        deviation = (current_log - old_log).abs().mean(dim=-1)
+        signal = RouterReplay.finite_regret_or_zero(deviation).masked_fill(~valid_replay, 0).detach()
         self._token_regret_calls.append(signal)
         return signal
 
     @staticmethod
     def _aggregate_drift(acc_attr: str) -> dict:
-        """Aggregate one drift accumulator across all router instances.
+        return _local_drift_stats([getattr(r, acc_attr) for r in RouterReplay.router_instances])
 
-        Returns raw aggregate counters, including TopK-Regret, First
-        Mismatch Layer counters, and per-layer severity counters
-        (``per_layer``, keyed by absolute Transformer layer index). Does NOT
-        reset the per-instance stats (call :meth:`clear_global_drift_stats`
-        separately).
-        """
-        total = 0
-        exact_match = 0
-        overlap_sum = 0.0
-        topk_regret_sum = 0.0
-        topk_regret_sq_sum = 0.0
-        topk_regret_absmax = 0.0
-        topk_regret_max = float("-inf")
-        topk_regret_min = float("inf")
-        mismatch_tokens = 0
-        topk = 0
-        first_mismatch_layer_sum = 0
-        first_mismatch_tokens = 0
-        first_mismatch_layer_counts: dict[int, int] = {}
-        for router in RouterReplay.router_instances:
-            acc = getattr(router, acc_attr)
-            total += acc.total
-            exact_match += acc.exact_match
-            overlap_sum += acc.overlap_sum
-            topk_regret_sum += acc.topk_regret_sum
-            topk_regret_sq_sum += acc.topk_regret_sq_sum
-            topk_regret_absmax = max(topk_regret_absmax, acc.topk_regret_absmax)
-            topk_regret_max = max(topk_regret_max, acc.topk_regret_max)
-            topk_regret_min = min(topk_regret_min, acc.topk_regret_min)
-            mismatch_tokens += acc.mismatch_tokens
-            topk = acc.topk or topk
-
-        # Calls are appended in forward order for every local layer. For each
-        # packed token, take the lowest Transformer layer that disagreed.
-        # This is the exact First Mismatch Layer when all MoE layers reside on
-        # the same pipeline stage (the normal PP=1 diagnostic configuration).
-        # With PP>1, route replay diagnostics are still collected per stage;
-        # the global PP reduction below does not retain token identities.
-        routers_with_masks = [
-            router for router in RouterReplay.router_instances if getattr(router, acc_attr).mismatch_masks
-        ]
-        if routers_with_masks and all(getattr(router, acc_attr).layer_idx is not None for router in routers_with_masks):
-            num_calls = min(len(getattr(router, acc_attr).mismatch_masks) for router in routers_with_masks)
-            for call_idx in range(num_calls):
-                masks = [getattr(router, acc_attr).mismatch_masks[call_idx] for router in routers_with_masks]
-                if len({tuple(mask.shape) for mask in masks}) != 1:
-                    continue
-                first = torch.full_like(masks[0], fill_value=2**31 - 1, dtype=torch.int64)
-                for router, mismatch_mask in zip(routers_with_masks, masks, strict=True):
-                    layer_idx = torch.full_like(first, getattr(router, acc_attr).layer_idx)
-                    first = torch.where(mismatch_mask, torch.minimum(first, layer_idx), first)
-                valid_first = first < 2**31 - 1
-                first_mismatch_tokens += int(valid_first.sum().item())
-                first_mismatch_layer_sum += int(first[valid_first].sum().item())
-                for layer_idx, count in zip(*torch.unique(first[valid_first], return_counts=True), strict=True):
-                    layer_idx = int(layer_idx.item())
-                    first_mismatch_layer_counts[layer_idx] = first_mismatch_layer_counts.get(layer_idx, 0) + int(
-                        count.item()
-                    )
-
-        # Per-layer severity: every router instance is a single Transformer
-        # layer, so the same counters can be grouped by absolute layer index.
-        # Unlike the first-mismatch distribution, these are exact under PP>1
-        # (each layer is counted only on its own pipeline stage).
-        per_layer: dict[int, dict[str, float]] = {}
-        for router in RouterReplay.router_instances:
-            acc = getattr(router, acc_attr)
-            layer_idx = acc.layer_idx
-            if layer_idx is None:
-                continue
-            layer_stats = per_layer.setdefault(
-                layer_idx,
-                {
-                    "total": 0,
-                    "exact_match": 0,
-                    "overlap_sum": 0.0,
-                    "mismatch_tokens": 0,
-                    "topk_regret_sum": 0.0,
-                },
+    @staticmethod
+    def pack_drift_stats(num_layers, *, device, dtype):
+        return [
+            _DriftAccumulator.pack(
+                [getattr(r, attr) for r in RouterReplay.router_instances], num_layers, device=device, dtype=dtype
             )
-            layer_stats["total"] += acc.total
-            layer_stats["exact_match"] += acc.exact_match
-            layer_stats["overlap_sum"] += acc.overlap_sum
-            layer_stats["mismatch_tokens"] += acc.mismatch_tokens
-            layer_stats["topk_regret_sum"] += acc.topk_regret_sum
-        return {
-            "total": total,
-            "exact_match": exact_match,
-            "overlap_sum": overlap_sum,
-            "topk_regret_sum": topk_regret_sum,
-            "topk_regret_sq_sum": topk_regret_sq_sum,
-            "topk_regret_absmax": topk_regret_absmax,
-            "topk_regret_max": topk_regret_max,
-            "topk_regret_min": topk_regret_min,
-            "mismatch_tokens": mismatch_tokens,
-            "first_mismatch_layer_sum": first_mismatch_layer_sum,
-            "first_mismatch_tokens": first_mismatch_tokens,
-            "first_mismatch_layer_counts": first_mismatch_layer_counts,
-            "per_layer": per_layer,
-            "topk": topk,
-        }
+            for attr in ("_drift", "_policy_drift")
+        ]
+
+    @staticmethod
+    def unpack_drift_stats(rows, hist, maxima, minima):
+        stats = _DriftAccumulator.unpack(rows, hist, maxima, minima)
+        if not stats["total"]:
+            return None
+        if not stats["mismatch_tokens"]:
+            stats["topk_regret_max"] = stats["topk_regret_min"] = 0.0
+        stats["num_layers"] = hist.numel()
+        return stats
 
     @staticmethod
     def get_global_drift_stats() -> dict:
@@ -794,6 +784,7 @@ class RouterReplay:
             router._drift.reset()
             router._policy_drift.reset()
             router._router_metrics.reset()
+            router.margin_stats = None
             router._token_regret_calls = []
 
 
@@ -811,7 +802,7 @@ def _router_probs_on_indices(logits: torch.Tensor, indices: torch.Tensor, score_
         # Qwen3/DeepSeek routers expose independent sigmoid scores rather than
         # a categorical softmax. These bounded scores are the model's native
         # probability-like router signal and are what RSPO compares.
-        full_probs = torch.sigmoid(logits.float())
+        return torch.sigmoid(logits.gather(1, indices).float())
     else:
         raise ValueError(f"Invalid score_function: {score_function}")
     return full_probs.gather(1, indices)
@@ -830,9 +821,11 @@ def compute_system_routing_delta(logits, native_indices, rollout_indices):
         raise ValueError("Native and rollout routes must have matching [tokens, topk] shapes")
     if logits.ndim != 2 or logits.shape[0] != native_indices.shape[0] or native_indices.shape[1] == 0:
         raise ValueError("System regret requires matching token counts and nonempty top-k")
-    z = logits.float()
     return (
-        (z.gather(1, native_indices.long()).mean(-1) - z.gather(1, rollout_indices.long()).mean(-1))
+        (
+            logits.gather(1, native_indices.long()).float().mean(-1)
+            - logits.gather(1, rollout_indices.long()).float().mean(-1)
+        )
         .clamp_min(0)
         .detach()
     )
@@ -989,11 +982,10 @@ def _patched_topk_routing_with_score_function(
                 if router_replay.target_topk_idx is None:
                     raise RuntimeError("RSPO requires aligned routed_experts for the original forward.")
                 valid_fixed = valid_fixed & (router_replay.target_topk_idx.to(logits.device) >= 0).all(dim=1)
-            fixed_probs = torch.ones(fixed_indices.shape, dtype=torch.float32, device=logits.device)
-            if bool(valid_fixed.any()):
-                fixed_probs[valid_fixed] = _router_probs_on_indices(
-                    logits[valid_fixed], fixed_indices[valid_fixed], score_function
-                )
+            safe = fixed_indices.masked_fill(~valid_fixed[:, None], 0)
+            fixed_probs = _router_probs_on_indices(logits.detach(), safe, score_function).masked_fill(
+                ~valid_fixed[:, None], 1.0
+            )
             if router_replay.old_probs_collection_enabled:
                 # Match the actor parameter precision to keep the cache at the
                 # paper's FP16/BF16-scale memory footprint; comparison is promoted
@@ -1176,8 +1168,12 @@ def apply_router_replay_patch():
         def topk_with_verl_replay(*args, **kwargs):
             bound = topk_signature.bind(*args, **kwargs)
             bound.apply_defaults()
-            if not isinstance(bound.arguments.get("router_replay"), RouterReplay):
+            controller = bound.arguments.get("router_replay")
+            if not isinstance(controller, RouterReplay):
                 return original_topk(*args, **kwargs)
+            if getattr(controller, "native_when_idle", False) and controller.router_replay_action is None:
+                bound.arguments["router_replay"] = None
+                return original_topk(*bound.args, **bound.kwargs)
             if bound.arguments.pop("dense_output", False):
                 raise NotImplementedError("verl router replay requires the training router's sparse output")
             return _patched_topk_routing_with_score_function(**bound.arguments)
@@ -1266,5 +1262,14 @@ def apply_router_replay_patch():
 
     # Step 4: Apply the patches
     TopKRouter.__init__ = patched_init
-    TopKRouter.routing = patched_routing
+    original_routing = TopKRouter.routing
+
+    @wraps(original_routing)
+    def routing(self, *args, **kwargs):
+        controller = getattr(self, "router_replay", None)
+        if getattr(controller, "native_when_idle", False) and controller.router_replay_action is None:
+            return original_routing(self, *args, **kwargs)
+        return patched_routing(self, *args, **kwargs)
+
+    TopKRouter.routing = routing
     TopKRouter._router_replay_patched = True

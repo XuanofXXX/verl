@@ -518,7 +518,7 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
             )
         else:  # Recompute old_log_probs
             with marked_timer("old_log_prob", timing_raw, color="blue"):
-                old_log_prob, old_log_prob_mfu = self._compute_old_log_prob(batch)
+                old_log_prob, old_log_prob_mfu, numeric_drift_metrics = self._compute_old_log_prob(batch)
                 entropys = old_log_prob.batch["entropys"]
                 response_masks = batch.batch["response_mask"]
                 actor_config = self.config.actor_rollout_ref.actor
@@ -533,6 +533,7 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
                     "perf/mfu/actor_infer": old_log_prob_mfu,
                 }
                 metrics.update(old_log_prob_metrics)
+                metrics.update(numeric_drift_metrics)
                 old_log_prob.batch.pop("entropys")
                 if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
                     actor_cfg = self.config.actor_rollout_ref.actor

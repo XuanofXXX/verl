@@ -81,9 +81,10 @@ class EngineRouterReplayConfig(BaseConfig):
     allowing for deterministic training through route recording and replay.
 
     Args:
-        mode (str): Router replay mode. Options: 'disabled', 'R2', 'R3'.
+        mode (str): Router replay mode. Options: 'disabled', 'R2', 'R2.5', 'R3'.
             - 'disabled': No router replay functionality
             - 'R2': Use Router Replay routing strategy
+            - 'R2.5': Favor rollout experts during top-k selection, optionally locking old choices.
             - 'R3': Use Rollout Router Replay routing strategy
         record_file (Optional[str]): File path to save recorded routing decisions.
             Required when mode is 'record', 'R2', or 'R3'.
@@ -96,6 +97,8 @@ class EngineRouterReplayConfig(BaseConfig):
             (rollout↔Actor at identical weights, from the old-logprob pass)
             and ``routing_drift_policy/*`` (π_old↔π_new native routing, R3/
             observe mode with old-logprob recompute only).
+        router_logit_metrics (bool): Also collect margins, logit standard deviation,
+            and gate-mass regret when drift_metric is enabled. Defaults to False.
         rspo_enabled (bool): Enable Router-Shift Policy Optimization. RSPO
             caches old-policy probabilities on Megatron-old native experts,
             computes the detached per-token router-shift ratio from Eq. (5-9),
@@ -137,9 +140,17 @@ class EngineRouterReplayConfig(BaseConfig):
 
     routing_reweight: RoutingReweightConfig = field(default_factory=RoutingReweightConfig)
     mode: str = "disabled"
+    margin: float = 0.1
+    lock_old: bool = False
+    # Zero-based HF logical layers; null means complement, both null means full R3.
+    rollout_layers: Optional[list[int]] = None
+    naive_layers: Optional[list[int]] = None
     record_file: Optional[str] = None
     replay_file: Optional[str] = None
     drift_metric: bool = False
+    router_logit_metrics: bool = False
+    # V1 pre-update native/replay log-probability diagnostics. Zero disables collection.
+    logprob_decomposition_interval: int = 0
     rspo_enabled: bool = False
     rspo_gamma_min: float = 0.8
     regret_is_enabled: bool = False
@@ -160,9 +171,35 @@ class EngineRouterReplayConfig(BaseConfig):
                 (self.rspo_enabled, self.regret_is_enabled, self.token_dropout_enabled, self.pinew_piold_drift_enabled)
             ):
                 raise ValueError("routing_reweight and legacy routing corrections are mutually exclusive")
-        valid_modes = ["disabled", "R2", "R3"]
+        if self.rollout_layers is not None or self.naive_layers is not None:
+            if self.mode != "R3":
+                raise ValueError("Layer-selective replay requires R3")
+            if self.logprob_decomposition_interval:
+                raise ValueError("logprob decomposition does not support layer-selective R3")
+            if any(
+                (self.routing_reweight.active, self.rspo_enabled, self.regret_is_enabled, self.token_dropout_enabled)
+            ):
+                raise ValueError("Layer-selective R3 does not support routing loss corrections")
+        if self.mode == "R2.5":
+            if not math.isfinite(self.margin) or self.margin < 0:
+                raise ValueError("R2.5 margin must be finite and nonnegative")
+            if self.lock_old and any(
+                (
+                    self.routing_reweight.active,
+                    self.rspo_enabled,
+                    self.regret_is_enabled,
+                    self.token_dropout_enabled,
+                    self.pinew_piold_drift_enabled,
+                )
+            ):
+                raise ValueError("Locked R2.5 stores selected routes instead of native routing correction anchors")
+        valid_modes = ["disabled", "R2", "R2.5", "R3"]
         if self.mode not in valid_modes:
             raise ValueError(f"Invalid router_replay mode: {self.mode}. Must be one of {valid_modes}")
+        if self.logprob_decomposition_interval < 0:
+            raise ValueError("router_replay.logprob_decomposition_interval must be nonnegative")
+        if self.logprob_decomposition_interval and self.mode == "R2":
+            raise ValueError("logprob decomposition does not support R2")
         enabled_token_signals = sum((self.rspo_enabled, self.regret_is_enabled, self.token_dropout_enabled))
         if enabled_token_signals > 1:
             raise ValueError(

@@ -243,6 +243,7 @@ def merge_router_topk_indices(
     vp_rank=None,
     local_cp_size=None,
     model=None,
+    retain=True,
 ):
     """
     Merge recorded router top-k indices across sequence-parallel ranks for all router instances,
@@ -258,6 +259,7 @@ def merge_router_topk_indices(
             the current micro-batch.
         vp_rank (Optional[int]): Virtual pipeline stage rank override. If None, the current VP rank from
             Megatron parallel state will be used.
+        retain: Whether to append a CPU result. False still executes all SP/CP restoration collectives.
         model: The forwarded model chunk. When given, routes are collected from its own routers instead
             of inferring their location in the process-global router registry.
 
@@ -282,6 +284,8 @@ def merge_router_topk_indices(
             router_instances_list = RouterReplayHelper.get_micro_batch_router_list(tf_config, vp_rank)
 
         if not router_instances_list:
+            if not retain:
+                return
             expected = get_moe_num_layers_to_build(tf_config, vp_rank)
             if expected:
                 raise RuntimeError(
@@ -376,7 +380,8 @@ def merge_router_topk_indices(
                 layers_topk_idx, packed_seq_params, attention_mask, batch_size, seq_len, post_process=True
             )
             layers_topk_idx = layers_topk_idx.view(torch.int16)
-        mini_layer_topk_idx_list.append(layers_topk_idx.cpu())
+        if retain:
+            mini_layer_topk_idx_list.append(layers_topk_idx.cpu())
 
 
 def build_r3_replay_mask(input_ids: torch.Tensor, response_mask: torch.Tensor) -> torch.Tensor:
@@ -464,13 +469,21 @@ def align_r3_router_replay_data(
 
 
 def merge_router_topk_probs(
-    input_ids, mini_layer_topk_prob_list, tf_config, vp_rank=None, local_cp_size=None, model=None, extra_features=0
+    input_ids,
+    mini_layer_topk_prob_list,
+    tf_config,
+    vp_rank=None,
+    local_cp_size=None,
+    model=None,
+    extra_features=0,
+    retain=True,
 ):
     """Merge old-policy top-k router probabilities into the batch layout.
 
     The layout transformations intentionally mirror
     :func:`merge_router_topk_indices`, yielding one nested tensor with shape
     ``[batch, tokens, local_moe_layers, topk]`` per scheduled micro-batch.
+    With retain=False, restoration collectives still run but the result is not cached on CPU.
     """
     with torch.no_grad():
         routers = (
@@ -479,6 +492,8 @@ def merge_router_topk_probs(
             else RouterReplayHelper.get_micro_batch_router_list(tf_config, vp_rank)
         )
         if not routers:
+            if not retain:
+                return
             if get_moe_num_layers_to_build(tf_config, vp_rank):
                 raise RuntimeError("RSPO probability capture found no routers for a stage with MoE layers.")
             empty = [
@@ -491,7 +506,8 @@ def merge_router_topk_probs(
             raise RuntimeError("RSPO old-policy pass did not capture probabilities for every local MoE layer.")
         layers_topk_probs = torch.stack([router.recorded_topk_probs for router in routers]).permute(1, 0, 2)
         restored = restore_router_token_values(layers_topk_probs, input_ids, tf_config, local_cp_size)
-        mini_layer_topk_prob_list.append(restored.cpu())
+        if retain:
+            mini_layer_topk_prob_list.append(restored.cpu())
 
 
 def split_routing_reference(reference, num_moe_layers, topk):
@@ -550,6 +566,15 @@ def restore_router_token_values(router_values, input_ids, tf_config, local_cp_si
     return router_values
 
 
+def margin_replay_options(config, *, forward_only, diagnostic_pass):
+    """Return (apply margin, record selected IDs, reuse old IDs) for one R2.5 pass."""
+    if diagnostic_pass:
+        # Both old and new probes score the exact rollout path, even in locked mode.
+        return False, False, False
+    reuse_old = config.lock_old and not forward_only
+    return not reuse_old, config.lock_old and forward_only, reuse_old
+
+
 def set_router_replay_data(
     layers_topk_idx,
     attention_mask,
@@ -560,6 +585,9 @@ def set_router_replay_data(
     model=None,
     layers_topk_probs=None,
     native_layers_topk_idx=None,
+    rollout_layer_indices=None,
+    replay_margin=None,
+    record_selected=False,
 ):
     """
     Scatter the packed router top-k indices back to sequence-parallel ranks and update each local
@@ -577,6 +605,9 @@ def set_router_replay_data(
             Megatron parallel state will be used.
         replay_mask (Optional[torch.Tensor]): Optional per-token mask. Masked tokens use replayed routes;
             unmasked tokens keep native Megatron routes.
+        rollout_layer_indices: Optional set of zero-based global Megatron layer positions to replay.
+            Other layers use native routing, retaining targets for drift observation. Applied after
+            CP/TP token slicing; EP still dispatches the resulting global expert IDs normally.
         model: The forwarded model (or list of VPP chunks). When given, targets are written to its own
             routers instead of a positional slice of the global RouterReplay.router_instances list.
 
@@ -643,6 +674,9 @@ def set_router_replay_data(
                 )
 
         def set_targets(router, idx, layer_idx):
+            router.replay_margin = replay_margin
+            router.record_selected = record_selected
+            router.use_native_routing = rollout_layer_indices is not None and layer_idx not in rollout_layer_indices
             router.set_target_indices(layers_topk_idx_reshape[idx].to(torch.int64), replay_mask=replay_mask_rmpad_split)
             router.set_drift_layer_idx(layer_idx)
 
@@ -848,11 +882,17 @@ def pp_gather(local_layers_router_map, tf_config):
     if world_size != pp_size:
         raise RuntimeError(f"pipeline group size {world_size} does not match configured PP size {pp_size}.")
     if local_layers_router_map.is_nested:
-        # all_gather_object preserves each sender's CUDA device, so normalize
-        # jagged route maps before concatenating routes from local PP ranks.
-        local_layers_router_map = local_layers_router_map.to("cpu")
-        layers_topk_idx_global_list = [None] * world_size
-        torch.distributed.all_gather_object(layers_topk_idx_global_list, local_layers_router_map, pp_group)
+        from verl.utils.megatron.router_map_gather import gather_nested_router_maps
+
+        vp_size = tf_config.virtual_pipeline_model_parallel_size
+        layer_counts_by_stage = None
+        if vp_size is not None:
+            layer_counts_by_stage = [
+                [get_moe_num_layers_to_build(tf_config, vp, pp) for vp in range(vp_size)] for pp in range(pp_size)
+            ]
+        return gather_nested_router_maps(
+            local_layers_router_map, pp_group, device_name, layer_counts_by_stage=layer_counts_by_stage
+        )
     else:
         # PP stages may own different numbers of MoE layers, including zero. Exchange
         # layer counts, pad only that dimension for NCCL, then remove the padding.
@@ -914,143 +954,57 @@ def pp_gather(local_layers_router_map, tf_config):
     return global_router_map
 
 
-def _finalize_drift_stats(stats: dict, tf_config) -> dict | None:
-    """All-reduce one stats dict across the MP group and normalize sentinels.
+def gather_and_clear_drift_stats(tf_config, *, router_logit_metrics: bool = False, margin_metrics=False) -> dict | None:
+    """Merge rollout, policy and optional logit counters before computing ratios.
 
-    Shared by the aggregate and the policy-drift component of
-    :func:`gather_and_clear_drift_stats`. Returns ``None`` when no tokens
-    were compared globally.
+    All ranks participate, including empty CP shards and dense-only PP stages.
+    Each group needs just one collective per reduction operation.
     """
-    # All-reduce across the model-parallel group (TP×PP) so every rank
-    # has the global totals. Different TP ranks see different tokens
-    # (sequence parallelism), and different PP ranks see different layers.
-    # NOTE: This is a collective op — every rank in the group MUST call it,
-    # even those with 0 local stats (e.g. dense-only PP stages), otherwise
-    # the all_reduce deadlocks.
-    try:
-        mp_group = mpu.get_model_parallel_group()
-    except Exception:
-        mp_group = None
+    from verl.utils.megatron.grad_finalize import trace_update_stage
 
-    if mp_group is not None and torch.distributed.get_world_size(mp_group) > 1:
-        # NCCL/HCCL process groups only accept accelerator tensors. Keep the
-        # floating-point counters together, but reduce top-k separately: it is
-        # a model constant, not an additive count.
-        count_dtype = torch.float64 if device_name in ("cpu", "cuda") else torch.float32
-        tensor = torch.tensor(
-            [
-                stats["total"],
-                stats["exact_match"],
-                stats["overlap_sum"],
-                stats["topk_regret_sum"],
-                stats["topk_regret_sq_sum"],
-                stats["mismatch_tokens"],
-                stats["first_mismatch_layer_sum"],
-                stats["first_mismatch_tokens"],
-            ],
-            dtype=count_dtype,
-            device=device_name,
-        )
-        topk = torch.tensor([stats["topk"]], dtype=torch.int64, device=device_name)
-        regret_absmax = torch.tensor([stats["topk_regret_absmax"]], dtype=count_dtype, device=device_name)
-        regret_max = torch.tensor([stats["topk_regret_max"]], dtype=count_dtype, device=device_name)
-        regret_min = torch.tensor([stats["topk_regret_min"]], dtype=count_dtype, device=device_name)
-        first_mismatch_counts = torch.zeros(tf_config.num_layers, dtype=count_dtype, device=device_name)
-        for layer_idx, count in stats["first_mismatch_layer_counts"].items():
-            first_mismatch_counts[layer_idx] = count
-        # Per-layer severity counters, one row per Transformer layer with
-        # columns (total, exact_match, overlap_sum, mismatch_tokens,
-        # topk_regret_sum). Rows for layers hosted on other PP stages stay
-        # zero locally and are summed into place by the all-reduce below.
-        per_layer_counts = torch.zeros(tf_config.num_layers, 5, dtype=count_dtype, device=device_name)
-        for layer_idx, layer_stats in stats["per_layer"].items():
-            per_layer_counts[layer_idx] = torch.tensor(
-                [
-                    layer_stats["total"],
-                    layer_stats["exact_match"],
-                    layer_stats["overlap_sum"],
-                    layer_stats["mismatch_tokens"],
-                    layer_stats["topk_regret_sum"],
-                ],
-                dtype=count_dtype,
-                device=device_name,
-            )
-        torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM, group=mp_group)
-        torch.distributed.all_reduce(topk, op=torch.distributed.ReduceOp.MAX, group=mp_group)
-        torch.distributed.all_reduce(regret_absmax, op=torch.distributed.ReduceOp.MAX, group=mp_group)
-        torch.distributed.all_reduce(regret_max, op=torch.distributed.ReduceOp.MAX, group=mp_group)
-        torch.distributed.all_reduce(regret_min, op=torch.distributed.ReduceOp.MIN, group=mp_group)
-        torch.distributed.all_reduce(first_mismatch_counts, op=torch.distributed.ReduceOp.SUM, group=mp_group)
-        torch.distributed.all_reduce(per_layer_counts, op=torch.distributed.ReduceOp.SUM, group=mp_group)
-        stats = {
-            "total": int(tensor[0].item()),
-            "exact_match": int(tensor[1].item()),
-            "overlap_sum": float(tensor[2].item()),
-            "topk_regret_sum": float(tensor[3].item()),
-            "topk_regret_sq_sum": float(tensor[4].item()),
-            "topk_regret_absmax": float(regret_absmax.item()),
-            "topk_regret_max": float(regret_max.item()),
-            "topk_regret_min": float(regret_min.item()),
-            "mismatch_tokens": int(tensor[5].item()),
-            "first_mismatch_layer_sum": int(tensor[6].item()),
-            "first_mismatch_tokens": int(tensor[7].item()),
-            "first_mismatch_layer_counts": {
-                layer_idx: int(count) for layer_idx, count in enumerate(first_mismatch_counts.tolist()) if count
-            },
-            "per_layer": {
-                layer_idx: {
-                    "total": int(row[0]),
-                    "exact_match": int(row[1]),
-                    "overlap_sum": float(row[2]),
-                    "mismatch_tokens": int(row[3]),
-                    "topk_regret_sum": float(row[4]),
+    with trace_update_stage("drift_pack"):
+        dtype = torch.float64 if device_name in ("cpu", "cuda") else torch.float32
+        packed = RouterReplay.pack_drift_stats(tf_config.num_layers, device=device_name, dtype=dtype)
+        rows, hist, maxima, minima = (torch.stack(field) for field in zip(*packed, strict=True))
+        sums = [rows, hist]
+        if router_logit_metrics:
+            sums.append(RouterReplay.get_global_router_stats(tf_config.num_layers, device=device_name, dtype=dtype))
+        if margin_metrics:
+            totals = torch.zeros(6, device=device_name, dtype=dtype)
+            for router in RouterReplay.router_instances:
+                if router.margin_stats is not None:
+                    totals.add_(router.margin_stats)
+            sums.append(totals)
+        summed = torch.cat([t.flatten() for t in sums])
+    with trace_update_stage("drift_reduce"):
+        if torch.distributed.is_initialized():
+            for group in (mpu.get_model_parallel_group(), mpu.get_data_parallel_group(with_context_parallel=True)):
+                if torch.distributed.get_world_size(group) > 1:
+                    torch.distributed.all_reduce(summed, op=torch.distributed.ReduceOp.SUM, group=group)
+                    torch.distributed.all_reduce(maxima, op=torch.distributed.ReduceOp.MAX, group=group)
+                    torch.distributed.all_reduce(minima, op=torch.distributed.ReduceOp.MIN, group=group)
+
+    with trace_update_stage("drift_to_cpu"):
+        # One device-to-host transfer after the final collective, including histograms.
+        parts = [*sums, maxima, minima]
+        host = torch.cat((summed, maxima.flatten(), minima.flatten())).cpu().split([t.numel() for t in parts])
+    rows, hist, *logits, maxima, minima = (v.view_as(t) for v, t in zip(host, parts, strict=True))
+    stats, policy_stats = (
+        RouterReplay.unpack_drift_stats(*source) for source in zip(rows, hist, maxima, minima, strict=True)
+    )
+    router_metrics = format_router_metrics(logits[0]) if router_logit_metrics else {}
+    if margin_metrics:
+        count, slots, retained, overlap, changed, gap = logits[-1].tolist()
+        if count:
+            router_metrics.update(
+                {
+                    "r2_5/rollout_retention_rate": [retained / slots],
+                    "r2_5/expert_overlap": [overlap / slots],
+                    "r2_5/native_override_rate": [changed / count],
+                    "r2_5/routing_regret": [gap / count],
                 }
-                for layer_idx, row in enumerate(per_layer_counts.tolist())
-                if row[0] > 0
-            },
-            "topk": int(topk.item()),
-        }
-
-    if stats["total"] == 0:
-        return None
-
-    # Max/min use sentinels until a mismatch is observed. Do not pass
-    # infinities into the generic metric reducer when the batch has none.
-    if stats["mismatch_tokens"] == 0:
-        stats["topk_regret_absmax"] = 0.0
-        stats["topk_regret_max"] = 0.0
-        stats["topk_regret_min"] = 0.0
-    stats["num_layers"] = tf_config.num_layers
-    return stats
-
-
-def gather_and_clear_drift_stats(tf_config) -> dict | None:
-    """Aggregate route-drift stats across all layers and model-parallel ranks.
-
-    Sums the drift accumulators from every ``RouterReplay`` instance,
-    all-reduces the totals across the TP×PP (model-parallel) group so every
-    rank holds global totals, then clears the per-instance accumulators.
-    Both components are reduced: the aggregate vLLM↔Megatron drift and the
-    π_old↔π_new native-routing policy drift (fed only when a π_old baseline
-    was shipped with the batch).
-
-    Returns aggregate/policy drift counters and formatted ``router_metrics``.
-    Drift counters are ``None`` when that comparison saw no tokens; returns
-    ``None`` when nothing was compared at all. Router histograms and gate-mass
-    moments are additionally merged over DP/CP before computing percentiles.
-    """
-    stats = _finalize_drift_stats(RouterReplay.get_global_drift_stats(), tf_config)
-    policy_stats = _finalize_drift_stats(RouterReplay.get_global_policy_drift_stats(), tf_config)
-    count_dtype = torch.float64 if device_name in ("cpu", "cuda") else torch.float32
-    router_stats = RouterReplay.get_global_router_stats(tf_config.num_layers, device=device_name, dtype=count_dtype)
-    if torch.distributed.is_initialized():
-        # MP covers TP x PP; DP-with-CP covers the remaining token shards,
-        # including expert-parallel ranks. Merge counts before percentiles.
-        for group in (mpu.get_model_parallel_group(), mpu.get_data_parallel_group(with_context_parallel=True)):
-            if torch.distributed.get_world_size(group) > 1:
-                torch.distributed.all_reduce(router_stats, op=torch.distributed.ReduceOp.SUM, group=group)
+            )
     RouterReplay.clear_global_drift_stats()
-    router_metrics = format_router_metrics(router_stats)
     if stats is None and policy_stats is None and not router_metrics:
         return None
     return {"drift": stats, "policy_drift": policy_stats, "router_metrics": router_metrics}
@@ -1059,7 +1013,7 @@ def gather_and_clear_drift_stats(tf_config) -> dict | None:
 def format_drift_metrics(stats: dict, prefix: str = "routing_drift") -> dict[str, list]:
     """Convert drift counts into final ``{prefix}/*`` metric ratios.
 
-    Ratios are computed here, per micro-batch, so only the aggregated
+    Ratios are computed after global engine-batch count reduction, so only the aggregated
     metrics flow on through the standard pipeline (DP all-gather in
     ``_postprocess_output``, ``chain.from_iterable`` flattening in
     ``train_mini_batch``, then the ``reduce_metrics`` mean). Values are
@@ -1085,17 +1039,20 @@ def format_drift_metrics(stats: dict, prefix: str = "routing_drift") -> dict[str
         result[f"{prefix}/topk_regret_absmax"] = [float(stats["topk_regret_absmax"])]
         result[f"{prefix}/topk_regret_max"] = [float(stats["topk_regret_max"])]
         # result[f"{prefix}/topk_regret_min"] = [float(stats["topk_regret_min"])]
-    first_mismatch_tokens = float(stats.get("first_mismatch_tokens", 0))
-    if first_mismatch_tokens:
-        layer_counts = stats.get("first_mismatch_layer_counts", {})
-        if layer_counts:
-            mode_layer, mode_count = max(layer_counts.items(), key=lambda kv: kv[1])
-            result[f"{prefix}/first_mismatch_layer_mode"] = [float(mode_layer)]
-            result[f"{prefix}/first_mismatch_layer_mode_ratio"] = [mode_count / first_mismatch_tokens]
-            for layer_idx, count in layer_counts.items():
-                result[f"{layer_prefix}first_mismatch_layer/layer_{layer_idx:02d}_ratio"] = [
-                    count / first_mismatch_tokens
-                ]
+    # Temporarily disabled: PP-local first-mismatch histograms cannot be
+    # summed into a global first-mismatch distribution. Restore only after
+    # taking a per-token minimum layer across PP before histogramming.
+    # first_mismatch_tokens = float(stats.get("first_mismatch_tokens", 0))
+    # if first_mismatch_tokens:
+    #     layer_counts = stats.get("first_mismatch_layer_counts", {})
+    #     if layer_counts:
+    #         mode_layer, mode_count = max(layer_counts.items(), key=lambda kv: kv[1])
+    #         result[f"{prefix}/first_mismatch_layer_mode"] = [float(mode_layer)]
+    #         result[f"{prefix}/first_mismatch_layer_mode_ratio"] = [mode_count / first_mismatch_tokens]
+    #         for layer_idx, count in layer_counts.items():
+    #             result[f"{layer_prefix}first_mismatch_layer/layer_{layer_idx:02d}_ratio"] = [
+    #                 count / first_mismatch_tokens
+    #             ]
     # Per-layer severity: how hard each MoE layer's routing drifted on its
     # own, independent of where a token's *first* mismatch occurred. Only
     # layers that saw tokens this batch are reported.

@@ -98,9 +98,15 @@ actor_rollout_ref:
       router_replay:
         _target_: verl.workers.config.EngineRouterReplayConfig
         mode: disabled
+        margin: 0.1
+        lock_old: false
         record_file: null
         replay_file: null
         drift_metric: false
+        router_logit_metrics: false
+        logprob_decomposition_interval: 0
+        rollout_layers: null
+        naive_layers: null
         routing_reweight:
           _target_: verl.workers.config.engine.RoutingReweightConfig
           enabled: false
@@ -334,9 +340,15 @@ actor_rollout_ref:
       router_replay:
         _target_: verl.workers.config.EngineRouterReplayConfig
         mode: disabled
+        margin: 0.1
+        lock_old: false
         record_file: null
         replay_file: null
         drift_metric: false
+        router_logit_metrics: false
+        logprob_decomposition_interval: 0
+        rollout_layers: null
+        naive_layers: null
         routing_reweight:
           _target_: verl.workers.config.engine.RoutingReweightConfig
           enabled: false
@@ -706,9 +718,15 @@ critic:
     router_replay:
       _target_: verl.workers.config.EngineRouterReplayConfig
       mode: disabled
+      margin: 0.1
+      lock_old: false
       record_file: null
       replay_file: null
       drift_metric: false
+      router_logit_metrics: false
+      logprob_decomposition_interval: 0
+      rollout_layers: null
+      naive_layers: null
       routing_reweight:
         _target_: verl.workers.config.engine.RoutingReweightConfig
         enabled: false

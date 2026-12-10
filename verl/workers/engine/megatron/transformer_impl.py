@@ -61,6 +61,7 @@ from verl.utils.megatron.router_replay_utils import (
     gather_and_clear_drift_stats,
     is_moe_layer,
     iter_model_routers,
+    margin_replay_options,
     merge_nested_router_maps,
     merge_router_topk_indices,
     merge_router_topk_probs,
@@ -563,6 +564,16 @@ class MegatronEngine(BaseEngine):
 
             count = enable_fused_multihot(module)
             print(f"[deepep_multihot] rank={torch.distributed.get_rank()} fused_managers={count}", flush=True)
+        from verl.utils.megatron.router_layer_selection import resolve_rollout_layers
+
+        self._rollout_layer_indices = resolve_rollout_layers(
+            self.engine_config.router_replay.rollout_layers,
+            self.engine_config.router_replay.naive_layers,
+            self.model_config.hf_config,
+            self.tf_config,
+        )
+        if self._rollout_layer_indices is not None:
+            logger.info("Selective R3 global Megatron rollout positions: %s", sorted(self._rollout_layer_indices))
         has_moe = not self.routing_reweight.active or (
             bool(getattr(self.tf_config, "num_moe_experts", None))
             and any(is_moe_layer(self.tf_config, i) for i in range(self.tf_config.num_layers))
@@ -659,6 +670,11 @@ class MegatronEngine(BaseEngine):
             and mpu.get_pipeline_model_parallel_rank() == mpu.get_pipeline_model_parallel_world_size() - 1
             and mpu.get_context_parallel_rank() == 0
             and (not self.engine_config.dynamic_context_parallel or mpu.get_data_parallel_rank() == 0)
+        )
+
+    def _should_retain_router_maps(self):
+        return self.engine_config.dynamic_context_parallel or (
+            mpu.get_context_parallel_rank() == 0 and mpu.get_tensor_model_parallel_rank() == 0
         )
 
     def initialize(self):
@@ -1116,11 +1132,28 @@ class MegatronEngine(BaseEngine):
             and data.get("routed_experts", None) is None
         )
 
-        for micro_batch in micro_batches:
-            tu.assign_non_tensor(micro_batch, num_micro_batch=n_micro_batch)
-            tu.assign_non_tensor(micro_batch, record_r2_routes=record_r2_routes)
-            if global_max_seqlen is not None:
-                tu.assign_non_tensor(micro_batch, forced_max_seqlen=global_max_seqlen)
+        replay_cfg = self.engine_config.router_replay
+        diagnostic_pass = tu.get_non_tensor_data(data, "logprob_decomposition_route", default=None) is not None
+        margin_mode = enable_routing_replay and replay_cfg.mode == "R2.5"
+        record_selected = replay_locked = False
+        micro_batch_metadata = dict(num_micro_batch=n_micro_batch)
+        if margin_mode:
+            apply_margin, record_selected, replay_locked = margin_replay_options(
+                replay_cfg, forward_only=forward_only, diagnostic_pass=diagnostic_pass
+            )
+            micro_batch_metadata["apply_replay_margin"] = apply_margin
+            micro_batch_metadata["replay_locked_old"] = replay_locked
+        capture_routes = record_r2_routes or record_selected
+        route_output_key = "r25_old_experts" if record_selected else "routed_experts"
+        micro_batch_metadata["record_r2_routes"] = capture_routes
+        if global_max_seqlen is not None:
+            micro_batch_metadata["forced_max_seqlen"] = global_max_seqlen
+
+        # Static CP/TP restores identical route maps on every rank. Only the
+        # output leader's PP group needs to retain and merge them on the CPU.
+        # DCP has per-rank sample assignments and keeps its existing collection.
+        retain_router_maps = self._should_retain_router_maps()
+        self._retain_router_maps = retain_router_maps
 
         forward_backward_func = get_forward_backward_func()
 
@@ -1154,6 +1187,10 @@ class MegatronEngine(BaseEngine):
         # Drift is collected during replay, or in disabled-mode observe-only
         # operation. R2 RECORD does not have vLLM routes to compare.
         drift_enabled = (enable_routing_replay or observe_drift) and self.engine_config.router_replay.drift_metric
+        # Locked updates receive selected old IDs, not rollout IDs. Never label
+        # their disagreement as rollout drift. The old pass still reports it.
+        if diagnostic_pass or replay_locked:
+            drift_enabled = False
         # Only collect weights for actor-loss calls.  Forward-only log-prob
         # calls have no loss callback that can consume the PP payload.
         # Covers both REIS (soft regret weight) and token dropout (hard 0/1
@@ -1180,7 +1217,9 @@ class MegatronEngine(BaseEngine):
         )
         if enable_routing_replay:
             # Set to REPLAY mode: for R3 mode or actor update phase in R2 mode
-            RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+            RouterReplay.set_global_router_replay_action(
+                RouterReplayAction.REPLAY_FORWARD, cache_backward_routes=not forward_only
+            )
             if record_r2_routes:
                 # In R2 mode, forward_only calls (e.g., compute_log_probs) need to record routing information
                 RouterReplay.set_global_router_replay_action(RouterReplayAction.RECORD)
@@ -1191,7 +1230,9 @@ class MegatronEngine(BaseEngine):
             RouterReplay.set_global_router_replay_action(RouterReplayAction.OBSERVE)
         # Observation is also used by loss corrections; it must not implicitly
         # enable metric collection when router_replay.drift_metric is disabled.
-        RouterReplay.set_drift_metric_enabled(drift_enabled)
+        RouterReplay.set_drift_metric_enabled(
+            drift_enabled, router_logit_metrics=self.engine_config.router_replay.router_logit_metrics
+        )
         if self.enable_routing_reweight:
             for _, router in iter_model_routers(self.module):
                 router.routing_reweight_config = self.routing_reweight
@@ -1209,12 +1250,16 @@ class MegatronEngine(BaseEngine):
         # Record it and ship it through the batch as ``old_native_experts``;
         # update passes use it for the RSPO/policy anchor as well as native
         # routing drift metrics. The loss anchor must survive with metrics off.
-        self._native_baseline_active = (drift_enabled or router_reference_enabled) and forward_only
+        self._native_baseline_active = (
+            (drift_enabled or router_reference_enabled) and forward_only and not record_selected
+        )
         if self._native_baseline_active:
             RouterReplay.set_native_baseline_capture_enabled(True)
 
         # batch should be a list of batches inside micro-batches
-        batch_generator = make_batch_generator(micro_batches, vpp_size=len(self.module))
+        batch_generator = make_batch_generator(
+            micro_batches, vpp_size=len(self.module), micro_batch_metadata=micro_batch_metadata
+        )
 
         # TODO: we may use the new schedule instead
         # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
@@ -1253,7 +1298,7 @@ class MegatronEngine(BaseEngine):
                     losses_reduced[0]["metrics"] = {}
                 losses_reduced[0]["metrics"].update(metrics)
 
-        if record_r2_routes or native_baseline_active:
+        if (capture_routes or native_baseline_active) and retain_router_maps:
             if not self.mini_layer_topk_idx_list:
                 raise RuntimeError("Router capture completed without recording any routes.")
             if self.tf_config.virtual_pipeline_model_parallel_size is not None:
@@ -1276,12 +1321,12 @@ class MegatronEngine(BaseEngine):
                 # This rank only recorded routes for its scheduled samples, in
                 # micro-batch order. Hand them per micro-batch to the leader
                 # collection below, which restores the original sample order.
-                if record_r2_routes:
-                    _attach_dcp_recorded_routes(losses_reduced, layers_topk_idx)
+                if capture_routes:
+                    _attach_dcp_recorded_routes(losses_reduced, layers_topk_idx, output_key=route_output_key)
                 if native_baseline_active:
                     _attach_dcp_recorded_routes(losses_reduced, layers_topk_idx, output_key="old_native_experts")
 
-        if router_reference_enabled:
+        if router_reference_enabled and retain_router_maps:
             if self.tf_config.virtual_pipeline_model_parallel_size is not None:
                 vp_size = len(self.module)
                 old_router_probs = reorder_and_merge_vpp_layers(
@@ -1316,11 +1361,11 @@ class MegatronEngine(BaseEngine):
                     )
                 else:
                     output = postprocess_batch_func(output_lst=losses_reduced, indices=indices, data=data)
-            if record_r2_routes and dcp_group is None:
-                output["model_output"]["routed_experts"] = layers_topk_idx
-            if native_baseline_active and dcp_group is None:
+            if capture_routes and dcp_group is None and retain_router_maps:
+                output["model_output"][route_output_key] = layers_topk_idx
+            if native_baseline_active and dcp_group is None and retain_router_maps:
                 output["model_output"]["old_native_experts"] = layers_topk_idx
-            if router_reference_enabled and dcp_group is None:
+            if router_reference_enabled and dcp_group is None and retain_router_maps:
                 output["model_output"]["old_router_probs"] = old_router_probs
                 if self.enable_routing_reweight:
                     output["model_output"]["routing_system_delta"] = routing_system_delta
@@ -1342,7 +1387,9 @@ class MegatronEngine(BaseEngine):
         # (collective all-reduce across TP×PP), but only the last PP stage
         # adds them to the output metrics dict.
         if drift_enabled:
-            drift_result = gather_and_clear_drift_stats(self.tf_config)
+            drift_result = gather_and_clear_drift_stats(
+                self.tf_config, router_logit_metrics=replay_cfg.router_logit_metrics, margin_metrics=margin_mode
+            )
             if drift_result is not None and mpu.is_pipeline_last_stage(ignore_virtual=True):
                 for stats, prefix in (
                     (drift_result["drift"], "routing_drift"),
@@ -1861,14 +1908,17 @@ class MegatronEngineWithLMHead(MegatronEngine):
             RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank, model=unwrapped_model)
             or RouterReplayHelper.is_observe_action(self.tf_config, vp_rank, model=unwrapped_model)
         ):
-            layers_topk_idx = model_inputs["routed_experts"]
+            replay_cfg = self.engine_config.router_replay
+            replay_locked = tu.get_non_tensor_data(batch, "replay_locked_old", False)
+            apply_margin = tu.get_non_tensor_data(batch, "apply_replay_margin", False)
+            layers_topk_idx = batch["r25_old_experts"] if replay_locked else model_inputs["routed_experts"]
             if layers_topk_idx is None:
                 raise RuntimeError(
                     "router_replay REPLAY: micro_batch has no routed_experts. "
                     "R2 compute_log_prob must record and preserve routes before actor update."
                 )
             replay_mask = None
-            if self.engine_config.router_replay.mode != "R2":
+            if replay_cfg.mode != "R2" and not replay_locked:
                 layers_topk_idx = align_r3_router_replay_data(
                     layers_topk_idx,
                     input_ids,
@@ -1886,6 +1936,9 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 model=unwrapped_model,
                 layers_topk_probs=model_inputs.get("old_router_probs"),
                 native_layers_topk_idx=model_inputs.get("old_native_experts"),
+                rollout_layer_indices=self._rollout_layer_indices,
+                replay_margin=replay_cfg.margin if apply_margin else None,
+                record_selected=apply_margin and tu.get_non_tensor_data(batch, "record_r2_routes", False),
             )
 
         # This function is called once for every scheduled original forward
@@ -2025,6 +2078,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 vp_rank,
                 local_cp_size=local_cp_size,
                 model=unwrapped_model,
+                retain=getattr(self, "_retain_router_maps", True),
             )
         if getattr(self, "_collect_rspo_reference_active", False):
             merge_router_topk_probs(
@@ -2034,6 +2088,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 vp_rank,
                 local_cp_size=local_cp_size,
                 model=unwrapped_model,
+                retain=getattr(self, "_retain_router_maps", True),
                 extra_features=int(self.enable_routing_reweight),
             )
 

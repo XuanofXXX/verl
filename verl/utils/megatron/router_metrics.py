@@ -52,7 +52,7 @@ class RouterMetricsAccumulator:
         return torch.zeros(num_layers + 1, _STATE_SIZE, device=device, dtype=dtype)
 
     @torch.no_grad()
-    def record(self, logits, rollout_indices, native_indices, score_function="softmax"):
+    def record(self, logits, rollout_indices, native_indices, score_function="softmax", *, valid=None):
         """Measure the raw top-k boundary and rollout's relative gate-mass loss.
 
         Gate mass is evaluated before selected-expert renormalization, using
@@ -65,31 +65,30 @@ class RouterMetricsAccumulator:
         if self.state is None:
             dtype = torch.float64 if z.device.type in ("cpu", "cuda") else torch.float32
             self.state = torch.zeros(_STATE_SIZE, device=z.device, dtype=dtype)
-        self.state[0] += z.shape[0]
-        finite = torch.isfinite(z).all(dim=-1)
-        z = z[finite]
-        rollout_indices = rollout_indices[finite]
-        native_indices = native_indices[finite]
-        self.state[1] += z.shape[0]
-        if not z.shape[0]:
-            return
-
+        if valid is None:
+            valid = torch.ones(z.shape[0], device=z.device, dtype=torch.bool)
+        self.state[0] += valid.sum()
+        finite = valid & torch.isfinite(z).all(dim=-1)
+        self.state[1] += finite.sum()
+        rollout_indices = rollout_indices.masked_fill(~finite[:, None], 0)
+        native_indices = native_indices.masked_fill(~finite[:, None], 0)
         std = z.std(dim=-1, correction=0)
-        self.state[2] += std.sum(dtype=self.state.dtype)
+        self.state[2] += std.masked_fill(~finite, 0).sum(dtype=self.state.dtype)
         topk = native_indices.shape[-1]
         if 0 < topk < z.shape[-1]:
             boundary = z.topk(topk + 1, dim=-1).values
             margin = boundary[:, -2] - boundary[:, -1]
             relative_margin = margin / std.clamp_min(torch.finfo(torch.float32).tiny)
             for idx, values in enumerate((margin, relative_margin)):
-                values = values[torch.isfinite(values)]
+                include = finite & torch.isfinite(values)
+                values = values.masked_fill(~include, 0)
                 # frexp also preserves FP32 subnormals without an FP64 cast.
                 mantissa, exponent = torch.frexp(values)
                 log_values = mantissa.clamp_min(0.5).log2() + exponent
                 bins = ((log_values - _LOG2_MIN) * _BINS_PER_OCTAVE).floor().long() + 1
                 bins = torch.where(values == 0, 0, bins).clamp(0, _NUM_BINS - 1)
                 start = _NUM_MOMENTS + idx * _NUM_BINS
-                self.state[start : start + _NUM_BINS] += torch.bincount(bins, minlength=_NUM_BINS)
+                self.state[start : start + _NUM_BINS].scatter_add_(0, bins, include.to(self.state.dtype))
 
         if score_function == "softmax":
             # The full-softmax denominator cancels in the mass ratio. Center
@@ -104,12 +103,12 @@ class RouterMetricsAccumulator:
         regret = -torch.expm1(rollout_mass - native_mass)
         mismatch = (rollout_indices.sort(dim=-1).values != native_indices.sort(dim=-1).values).any(dim=-1)
         regret = torch.where(mismatch, regret, 0.0)
-        valid_mass = torch.isfinite(regret)
+        valid_mass = finite & torch.isfinite(regret)
         self.state[3] += valid_mass.sum()
-        self.state[4] += regret[valid_mass].sum(dtype=self.state.dtype)
+        self.state[4] += regret.masked_fill(~valid_mass, 0).sum(dtype=self.state.dtype)
         mismatch = mismatch & valid_mass
         self.state[5] += mismatch.sum()
-        self.state[6] += regret[mismatch].sum(dtype=self.state.dtype)
+        self.state[6] += regret.masked_fill(~mismatch, 0).sum(dtype=self.state.dtype)
 
 
 def _histogram_percentiles(histogram):

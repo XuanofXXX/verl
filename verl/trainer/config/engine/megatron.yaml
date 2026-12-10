@@ -139,11 +139,16 @@ router_replay:
   # Target dataclass for this configuration
   _target_: verl.workers.config.EngineRouterReplayConfig
 
-  # Router replay mode: disabled, R2, R3
+  # Router replay mode: disabled, R2, R2.5, R3
   # - R2: Record actor old-logprob routes and replay them during update.
   #       Requires algorithm.rollout_correction.bypass_mode=false.
   # - R3: Use R3 routing strategy (record mode)
   mode: disabled
+
+  # R2.5 adds log1p(margin) only when selecting rollout experts.
+  # lock_old replays the old pass's selection during the update.
+  margin: 0.1
+  lock_old: false
 
   # File path to save recorded routing decisions
   # Required when mode is 'record', 'R2', or 'R3'
@@ -159,6 +164,17 @@ router_replay:
   # rollout↔Actor component) and routing_drift_policy/* (π_old↔π_new
   # component; requires old-logprob recompute, no bypass_mode).
   drift_metric: false
+
+  # Optional margin/margin_rel/logits_std and gate-mass regret diagnostics.
+  # Requires drift_metric=true; basic mismatch/overlap/topk regret are independent.
+  router_logit_metrics: false
+
+  # Log native/replayed token scores every N trainer steps. 0 disables diagnostics.
+  # V1 supports native training (disabled), R2.5 and full R3. Requires rollout
+  # routes, rollout.calculate_log_probs=true and bypass_mode=false.
+  logprob_decomposition_interval: 0
+  rollout_layers: null
+  naive_layers: null
 
   # Router-Shift Policy Optimization (arXiv:2510.23027). Cache the old
   # probabilities on Megatron-old native experts and rescale the policy ratio

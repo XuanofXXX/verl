@@ -116,6 +116,54 @@ def test_targets_are_written_to_the_forwarded_models_own_routers(orphans_then_mo
     assert all(orphan.target_topk_idx is None for orphan in orphans)
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_margin_round_trip_with_strict_rollout_probes(orphans_then_model, tf_config, monkeypatch, locked):
+    _, model = orphans_then_model
+    monkeypatch.setattr(router_replay_utils, "gather_from_sequence_parallel_region", lambda x, **kw: x)
+    monkeypatch.setattr(router_replay_utils, "postprocess_packed_seqs", lambda x, *args, **kw: x)
+    rollout = torch.tensor([0, 1]).expand(1, NUM_TOKENS, NUM_LAYERS, TOPK).clone()
+    mask = torch.ones(1, NUM_TOKENS, dtype=torch.bool)
+    cfg = SimpleNamespace(lock_old=locked)
+    saved = []
+
+    def prepare(*, forward_only, probe):
+        RouterReplay.clear_global_indices()
+        margin, record, reuse = router_replay_utils.margin_replay_options(
+            cfg, forward_only=forward_only, diagnostic_pass=probe
+        )
+        router_replay_utils.set_router_replay_data(
+            saved[0] if reuse else rollout,
+            mask,
+            tf_config,
+            model=model,
+            replay_margin=0.1 if margin else None,
+            record_selected=record,
+        )
+
+    def select(router, row):
+        scores = torch.tensor(row).expand(NUM_TOKENS, -1)
+        router.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+        return router.get_replay_topk(scores, TOPK, default_compute_topk=lambda x, k, **kw: x.topk(k))[1]
+
+    old, new = [1.0, 0.0, 2.0, 1.05], [0.0, 3.0, 0.1, 4.0]
+    # Final IDs differ from both rollout [0,1] and the unmodified old top-k [2,3].
+    prepare(forward_only=True, probe=False)
+    for router in _routers(model):
+        assert select(router, old)[0].tolist() == [2, 0]
+    if locked:
+        router_replay_utils.merge_router_topk_indices(mask, mask.long(), saved, tf_config, model=model)
+    # Both diagnostic passes are inference, including the one at the new weights.
+    for logits in (old, new):
+        prepare(forward_only=True, probe=True)
+        for router in _routers(model):
+            assert select(router, logits)[0].tolist() == [0, 1]
+            assert router.recorded_topk_idx is None
+    prepare(forward_only=False, probe=False)
+    for router in _routers(model):
+        assert select(router, new)[0].tolist() == ([2, 0] if locked else [3, 1])
+    assert rollout[0, 0, 0].tolist() == [0, 1]
+
+
 def test_action_is_toggled_on_the_forwarded_models_own_routers(orphans_then_model):
     orphans, model = orphans_then_model
 
@@ -388,6 +436,7 @@ def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_c
         tf_config=tf_config,
         enable_routing_replay=not observe,
         enable_routing_observation=observe,
+        _rollout_layer_indices=None,
         _get_context_parallel_layout=lambda model: "zigzag",
         prepare_model_inputs=lambda batch: dict(
             input_ids=input_ids,

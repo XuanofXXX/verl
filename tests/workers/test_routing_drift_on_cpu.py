@@ -54,6 +54,52 @@ def _ratios(stats: dict) -> dict:
     return {key: values[0] for key, values in format_drift_metrics(stats).items()}
 
 
+@pytest.mark.parametrize("padded", [False, True])
+def test_policy_drift_actor_update_uses_response_mask(monkeypatch, padded):
+    from types import SimpleNamespace
+
+    from verl.workers.engine.megatron import transformer_impl
+
+    signal = torch.arange(9, dtype=torch.float32)
+    data = {
+        "input_ids": torch.nested.nested_tensor_from_jagged(signal.long(), torch.tensor([0, 5, 9])),
+        "num_micro_batch": 1,
+    }
+    if padded:
+        data.update(
+            prompts=torch.zeros(2, 3),
+            attention_mask=torch.tensor([[0, 1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0, 0]]),
+            response_mask=torch.tensor([[1, 0, 1, 0], [1, 0, 0, 0]]),
+        )
+    else:
+        data["response_mask"] = torch.nested.as_nested_tensor(
+            [torch.tensor([1, 0, 1]), torch.tensor([1])], layout=torch.jagged
+        )
+    data["loss_mask"] = data["response_mask"]
+    engine = SimpleNamespace(
+        prepare_model_outputs=lambda *_: {},
+        enable_pinew_piold_drift=True,
+        enable_rspo=False,
+        enable_regret_is=False,
+        enable_token_dropout=False,
+        enable_routing_reweight=False,
+        _pop_pipeline_token_regret=lambda: signal,
+        _get_num_moe_layers=lambda: 1,
+        get_data_parallel_group=lambda: None,
+        engine_config=SimpleNamespace(dynamic_context_parallel=False),
+        tf_config=None,
+    )
+    monkeypatch.setattr(transformer_impl.mpu, "is_pipeline_last_stage", lambda **kw: True)
+    _, output = transformer_impl.MegatronEngineWithLMHead.postprocess_micro_batch_func(
+        engine, None, data, False, lambda **kw: (torch.tensor(0.0), {})
+    )
+    # Predictions at positions 1, 3, 7 correspond to the three trainable actions.
+    assert output["metrics"]["stability/router_drift_policy/delta_max"] == [7.0]
+    assert output["metrics"]["stability/router_drift_policy/gamma_mean"].aggregate() == pytest.approx(
+        torch.exp(-signal[[1, 3, 7]]).mean().item()
+    )
+
+
 class TestRecordDrift:
     """Tests for the per-instance _record_drift comparison logic."""
 
@@ -242,23 +288,9 @@ class TestGlobalAggregation:
         assert stats["first_mismatch_layer_sum"] == 3 + 7
         ratios = _ratios(stats)
         assert "routing_drift/first_mismatch_layer" not in ratios
-        # Per-layer counts are emitted as a first-mismatch distribution.
         policy = format_drift_metrics(stats, prefix="routing_drift/policy")
-        assert policy["policy_first_mismatch_layer/layer_03_ratio"] == [0.5]
+        assert not any("first_mismatch" in key for key in ratios | policy)
         assert all(key.count("/") == 1 for key in policy)
-        assert ratios["first_mismatch_layer/layer_03_ratio"] == pytest.approx(0.5)
-        assert ratios["first_mismatch_layer/layer_07_ratio"] == pytest.approx(0.5)
-        # Ties break toward the first layer seen; assert mode belongs to the set.
-        assert ratios["routing_drift/first_mismatch_layer_mode"] in (3.0, 7.0)
-        assert ratios["routing_drift/first_mismatch_layer_mode_ratio"] == pytest.approx(0.5)
-        # A clear winner: layer 7 dominates, so mode is 7 even though the
-        # mean (5.0) sits on a layer no token ever mismatched on first.
-        # (Pretend 4 tokens mismatched: 1 first at layer 3, 3 first at 7.)
-        stats["first_mismatch_layer_counts"] = {3: 1, 7: 3}
-        stats["first_mismatch_tokens"] = 4
-        ratios = _ratios(stats)
-        assert ratios["routing_drift/first_mismatch_layer_mode"] == 7.0
-        assert ratios["routing_drift/first_mismatch_layer_mode_ratio"] == pytest.approx(0.75)
 
     def test_per_layer_mismatch_ratios_are_emitted(self):
         """Each MoE layer emits its own mismatch frequency."""
@@ -338,14 +370,18 @@ class TestPolicyDrift:
 
         assert RouterReplay.get_global_policy_drift_stats()["total"] == 0
 
-    def test_baseline_rows_slices_valid_rows(self):
-        """baseline_rows aligns the full micro-batch baseline to the rollout-valid rows."""
+    def test_policy_baseline_respects_full_token_mask(self):
         router = _make_router()
-        router.set_native_baseline_indices(torch.tensor([[0, 1], [2, 3], [4, 5]]))
-
-        rows = router.baseline_rows(torch.tensor([True, False, True]))
-
-        assert torch.equal(rows, torch.tensor([[0, 1], [4, 5]]))
+        native = torch.tensor([[0], [1], [2]])
+        router._record_drift(
+            native,
+            native,
+            torch.ones(3, 3),
+            baseline_indices=torch.tensor([[0], [999], [-1]]),
+            valid=torch.tensor([True, False, True]),
+        )
+        assert RouterReplay.get_global_policy_drift_stats()["total"] == 1
+        assert RouterReplay.get_global_drift_stats()["total"] == 2
 
     def test_incompatible_baseline_shape_is_skipped(self):
         """A baseline with a different token layout must not crash or record."""
@@ -374,7 +410,7 @@ def test_router_logit_metrics_follow_replay_mask_and_skip_recomputation(score_fu
     router = _make_router()
     router.set_drift_layer_idx(0)
     router.set_router_replay_action(action)
-    router.drift_metric_enabled = enabled
+    RouterReplay.set_drift_metric_enabled(enabled, router_logit_metrics=True)
     router.set_target_indices(
         torch.tensor([[2, 3], [-1, -1], [0, 1], [1, 2]]),
         replay_mask=torch.tensor([False, True, True, True]),
@@ -437,6 +473,7 @@ def test_router_histograms_reduce_across_parallel_token_shards(monkeypatch, redu
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2 if group is target_group else 1)
     router = _make_router()
     router.set_drift_layer_idx(0)
+    RouterReplay.set_drift_metric_enabled(True, router_logit_metrics=True)
     if local_tokens:
         router._record_drift(torch.tensor([[2, 3]]), torch.tensor([[0, 1]]), torch.tensor([[3.0, 2.0, 1.0, 0.0]]))
     remote = RouterMetricsAccumulator()
@@ -449,13 +486,13 @@ def test_router_histograms_reduce_across_parallel_token_shards(monkeypatch, redu
     merges = []
 
     def all_reduce(tensor, op, group):
-        if tensor.shape == remote_state.shape:
+        if op == torch.distributed.ReduceOp.SUM:
             assert group is target_group
             merges.append(group)
-            tensor.add_(remote_state)
+            tensor[-remote_state.numel() :].add_(remote_state.flatten())
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    result = rr_utils.gather_and_clear_drift_stats(SimpleNamespace(num_layers=1))
+    result = rr_utils.gather_and_clear_drift_stats(SimpleNamespace(num_layers=1), router_logit_metrics=True)
     metrics = result["router_metrics"]
     assert merges == [target_group]
     assert metrics["router/margin_p50"][0] == pytest.approx(100, rel=0.023)
@@ -553,3 +590,206 @@ class TestFormatDriftMetrics:
         assert "routing_drift/topk_regret" not in ratios
         assert ratios["routing_drift/exact_match_acc"] == 0.0
         assert ratios["routing_drift/overlap_ratio"] == 0.0
+
+
+@pytest.mark.parametrize("mp_size", [1, 2])
+@pytest.mark.parametrize("local_tokens", [0, 1])
+def test_drift_merges_raw_dp_cp_counts_before_ratios(monkeypatch, mp_size, local_tokens):
+    from types import SimpleNamespace
+
+    mp_group, dp_cp_group = object(), object()
+    monkeypatch.setattr(rr_utils, "device_name", "cpu")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(rr_utils.mpu, "get_model_parallel_group", lambda: mp_group)
+
+    def get_dp_group(*, with_context_parallel):
+        assert with_context_parallel
+        return dp_cp_group
+
+    monkeypatch.setattr(rr_utils.mpu, "get_data_parallel_group", get_dp_group)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: mp_size if group is mp_group else 8)
+    router = _make_router()
+    router.set_drift_layer_idx(0)
+    if local_tokens:
+        router._record_drift(torch.tensor([[0]]), torch.tensor([[0]]), torch.tensor([[2.0, 0.0]]))
+    # Exercise the same packing as real remote ranks, including an empty policy source.
+    remotes = {}
+    for group in (mp_group, dp_cp_group):
+        monkeypatch.setattr(RouterReplay, "router_instances", [])
+        other = _make_router()
+        other.set_drift_layer_idx(0)
+        if group is mp_group:
+            other._record_drift(torch.tensor([[0]]), torch.tensor([[0]]), torch.tensor([[2.0, 0.0]]))
+        else:
+            other._record_drift(
+                torch.ones(3, 1, dtype=torch.long),
+                torch.zeros(3, 1, dtype=torch.long),
+                torch.tensor([[2.0, 0.0], [4.0, 0.0], [6.0, 0.0]]),
+            )
+        packed = RouterReplay.pack_drift_stats(1, device="cpu", dtype=torch.float64)
+        remotes[group] = {
+            torch.distributed.ReduceOp.SUM: torch.cat(
+                [torch.stack(field).flatten() for field in list(zip(*packed, strict=True))[:2]]
+            ),
+            torch.distributed.ReduceOp.MAX: torch.stack([entry[2] for entry in packed]),
+            torch.distributed.ReduceOp.MIN: torch.stack([entry[3] for entry in packed]),
+        }
+    monkeypatch.setattr(RouterReplay, "router_instances", [router])
+    calls = []
+
+    def all_reduce(tensor, op, group):
+        calls.append(group)
+        remote = remotes[group][op]
+        if op == torch.distributed.ReduceOp.SUM:
+            tensor.add_(remote)
+        elif op == torch.distributed.ReduceOp.MAX:
+            tensor.copy_(torch.maximum(tensor, remote))
+        else:
+            tensor.copy_(torch.minimum(tensor, remote))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    result = rr_utils.gather_and_clear_drift_stats(SimpleNamespace(num_layers=1))["drift"]
+    assert calls == ([mp_group] * 3 if mp_size > 1 else []) + [dp_cp_group] * 3
+    matches = local_tokens + (mp_size > 1)
+    assert result["total"] == matches + 3
+    assert result["topk_regret_min"] == 2
+    for prefix in ("routing_drift", "routing_drift/policy"):
+        metrics = format_drift_metrics(result, prefix)
+        name = prefix.replace("/", "_")
+        assert metrics[f"{name}/exact_match_acc"] == pytest.approx([matches / (matches + 3)])
+        assert metrics[f"{name}/overlap_ratio"] == pytest.approx([matches / (matches + 3)])
+        assert metrics[f"{name}/topk_regret_mean"] == [4]
+        assert metrics[f"{name}/topk_regret_std"] == pytest.approx([(56 / 3 - 16) ** 0.5])
+        assert metrics[f"{name}/topk_regret_max"] == [6]
+        layer_prefix = "policy_" if "policy" in prefix else ""
+        assert metrics[f"{layer_prefix}mismatch_ratio_per_layer/layer_00"] == pytest.approx([3 / (matches + 3)])
+        assert result["first_mismatch_layer_counts"] == {0: 3}
+
+
+@pytest.mark.parametrize("detailed", [False, True])
+def test_logit_metrics_switch_preserves_basic_route_drift(monkeypatch, detailed):
+    from types import SimpleNamespace
+
+    from verl.workers.config.engine import EngineRouterReplayConfig
+
+    assert EngineRouterReplayConfig().router_logit_metrics is False
+    router = _make_router()
+    router.set_drift_layer_idx(0)
+    RouterReplay.set_drift_metric_enabled(True, router_logit_metrics=detailed)
+    router._record_drift(torch.tensor([[0, 2]]), torch.tensor([[0, 1]]), torch.tensor([[3.0, 2.0, 1.0, 0.0]]))
+    assert (router._router_metrics.state is not None) == detailed
+    assert router._drift.total == 1
+    if not detailed:
+
+        def unexpected_histogram(*args, **kwargs):
+            pytest.fail("Disabled logit metrics must not allocate or reduce router histograms")
+
+        monkeypatch.setattr(RouterReplay, "get_global_router_stats", unexpected_histogram)
+    monkeypatch.setattr(rr_utils, "device_name", "cpu")
+    result = rr_utils.gather_and_clear_drift_stats(SimpleNamespace(num_layers=1), router_logit_metrics=detailed)
+    metrics = rr_utils.format_drift_metrics(result["drift"])
+    assert metrics["routing_drift/exact_match_acc"] == [0.0]
+    assert metrics["routing_drift/overlap_ratio"] == [0.5]
+    assert "routing_drift/topk_regret_mean" in metrics
+    assert bool(result["router_metrics"]) == detailed
+
+
+@pytest.mark.parametrize("native_layer", [False, True])
+def test_recompute_uses_final_routes_fifo_and_current_scores(native_layer):
+    router = _make_router()
+    router.use_native_routing = native_layer
+    router.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    expected = []
+    for size in (2, 3):
+        scores = torch.tensor([[0.0, 1.0, 2.0]]).repeat(size, 1)
+        targets = torch.zeros(size, 1, dtype=torch.long)
+        targets[-1] = -1
+        router.set_target_indices(targets)
+        _, indices = router.get_replay_topk(scores, 1, default_compute_topk=lambda s, k, **kw: s.topk(k))
+        expected.append(indices.clone())
+    router.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    for indices in expected:
+        scores = torch.tensor([[3.0, 1.0, 0.0]]).repeat(len(indices), 1).requires_grad_()
+        # No native callback is available during recomputation.
+        values, actual = router.get_replay_topk(scores, 1)
+        torch.testing.assert_close(actual, indices)
+        torch.testing.assert_close(values, scores.gather(1, indices))
+        values.sum().backward()
+        torch.testing.assert_close(scores.grad, torch.zeros_like(scores).scatter_(1, indices, 1.0))
+    assert not router.replay_backward_list
+
+
+def test_masked_drift_stays_on_device_and_preserves_token_positions(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class FixedShapeOnly(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func not in (
+                torch.ops.aten._local_scalar_dense.default,
+                torch.ops.aten.nonzero.default,
+                torch.ops.aten.index.Tensor,
+                torch.ops.aten.bincount.default,
+            ), func
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(rr_utils, "device_name", "cpu")
+    routers = [_make_router(), _make_router()]
+    RouterReplay.set_global_router_replay_action(RouterReplayAction.REPLAY_FORWARD, cache_backward_routes=False)
+    RouterReplay.set_drift_metric_enabled(True, router_logit_metrics=True)
+    scores = torch.tensor([[3.0, 1.0], [1.0, 3.0], [float("nan"), 1.0]])
+    for layer, router in enumerate(routers):
+        router.set_drift_layer_idx(layer)
+        router.regret_collection_enabled = True
+        router.set_target_indices(
+            torch.tensor([[1], [-1 if layer == 0 else 0], [999]]), replay_mask=torch.tensor([True, True, False])
+        )
+        router.set_native_baseline_indices(torch.tensor([[0], [1], [999]]))
+        with FixedShapeOnly():
+            router.get_replay_topk(scores, 1, default_compute_topk=lambda s, k, **kw: s.topk(k))
+        assert not router.replay_backward_list
+        assert router._token_regret_calls[0][-1] == 0
+    with FixedShapeOnly():
+        RouterReplay.pack_drift_stats(2, device="cpu", dtype=torch.float64)
+    result = rr_utils.gather_and_clear_drift_stats(SimpleNamespace(num_layers=2), router_logit_metrics=True)
+    assert result["drift"]["first_mismatch_layer_counts"] == {0: 1, 1: 1}
+    assert result["drift"]["total"] == 3
+    assert result["drift"]["topk_regret_sum"] == 6
+    assert result["policy_drift"]["first_mismatch_layer_counts"] == {}
+    assert result["policy_drift"]["topk_regret_min"] == 0
+    assert result["router_metrics"]["router/nonfinite_logits_ratio"] == [0.0]
+    assert rr_utils.gather_and_clear_drift_stats(SimpleNamespace(num_layers=2)) is None
+
+
+@pytest.mark.parametrize("mode", ["softmax", "sigmoid"])
+def test_checkpoint_grouped_replay_matches_eager_gradients(mode):
+    from torch.utils.checkpoint import checkpoint
+
+    router = _make_router()
+    router.set_target_indices(torch.tensor([[0, 1], [-1, -1]]))
+    router.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    bias = torch.tensor([0.0, 0.0, 0.3, 0.1]) if mode == "sigmoid" else None
+
+    def forward(x):
+        probs, _ = _patched_topk_routing_with_score_function(
+            x,
+            topk=2,
+            use_pre_softmax=False,
+            num_groups=2,
+            group_topk=1,
+            score_function=mode,
+            expert_bias=bias,
+            fused=False,
+            router_replay=router,
+            scaling_factor=1.0,
+        )
+        return (probs * torch.arange(4)).sum()
+
+    x = torch.tensor([[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]], requires_grad=True)
+    eager = torch.autograd.grad(forward(x), x)[0]
+    router.replay_backward_list.clear()
+    loss = checkpoint(forward, x, use_reentrant=False)
+    router.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], eager)
+    assert not router.replay_backward_list

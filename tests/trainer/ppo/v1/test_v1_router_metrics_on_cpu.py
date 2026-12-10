@@ -23,6 +23,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
+from verl.trainer.ppo.logprob_decomposition import logprob_decomposition_enabled
 from verl.utils.metric.utils import ROUTER_METRIC_PREFIXES, numeric_router_metric_name, reduce_metrics
 from verl.utils.py_functional import list_of_dict_to_dict_of_list, rename_dict
 
@@ -54,6 +55,7 @@ def _method(name, namespace):
         KVBatchMeta=object,
         TensorDict=object,
         reduce_metrics=reduce_metrics,
+        logprob_decomposition_enabled=logprob_decomposition_enabled,
     )
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[name]
@@ -83,7 +85,13 @@ def _config():
 
 
 @pytest.mark.parametrize("worker_list", [False, True])
-def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_list):
+def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_list, monkeypatch):
+    def pad_metric_fields(fields):
+        assert "old_native_experts" not in fields
+        assert "old_router_probs" not in fields
+        return fields
+
+    monkeypatch.setattr(_Fields, "to_padded_tensor", pad_metric_fields)
     worker_metrics = {
         "router/margin_p1": [0.25],
         "router_margin_rel_p50_per_layer/layer_00": [0.5],
@@ -122,8 +130,14 @@ def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_
     trainer = SimpleNamespace(
         config=_config(), actor_rollout_wg=SimpleNamespace(compute_log_prob=Mock(return_value=output))
     )
+    def compute_without_sampler_payload(worker_batch):
+        assert set(worker_batch.extra_info["tq_exclude_fields"]) == {"sc_topk_ids", "sc_topk_logprobs"}
+        return output
+
+    trainer.actor_rollout_wg.compute_log_prob.side_effect = compute_without_sampler_payload
     metrics = {}
     assert compute(trainer, batch, metrics) is batch
+    assert "tq_exclude_fields" not in batch.extra_info
     assert metrics["numeric_router/margin_p1"] == 0.25
     assert metrics["numeric_router_margin_rel_p50_per_layer/layer_00"] == 0.5
     assert metrics["routing_drift_numeric/gate_mass_regret_mean"] == 0.2
@@ -135,6 +149,86 @@ def test_v1_old_logprob_retains_numeric_router_metrics_and_native_routes(worker_
     assert "mfu" not in metrics
     assert "old_native_experts" in queue.kv_batch_get.call_args.kwargs["select_fields"]
     assert "old_native_experts" in queue.kv_batch_put.call_args.kwargs["fields"]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("observe", [False, True])
+def test_v1_margin_route_dispatch(locked, observe):
+    from copy import copy
+
+    from verl.trainer.ppo.logprob_decomposition import sample_decomposition_sessions, token_flip_config
+    from verl.utils import tensordict_utils as tu
+
+    config = _config()
+    config.actor_rollout_ref.actor.megatron.router_replay.update(
+        mode="R2.5", lock_old=locked, logprob_decomposition_interval=2
+    )
+    config.trainer = {"v1": {"logprob_decomposition_sample_fraction": 1.0}}
+    config.algorithm.rollout_correction = {"rollout_is": "token"}
+    config.actor_rollout_ref.actor.clip_ratio = 0.2
+    config.actor_rollout_ref.rollout.enable_rollout_routing_replay = True
+    batch = _Batch(keys=["a_1_0", "b_1_0"], tags=[{}, {}], partition_id="train", extra_info={}, fields=["input_ids"])
+    data = _Fields(
+        {
+            k: torch.ones(2, 3)
+            for k in (
+                "entropy",
+                "log_probs",
+                "response_mask",
+                "responses",
+                "rollout_log_probs",
+                "old_native_experts",
+            )
+        }
+    )
+    queue = SimpleNamespace(kv_batch_get=Mock(return_value=data), kv_batch_put=Mock(return_value=batch))
+    worker = SimpleNamespace(
+        compute_log_prob=Mock(return_value=_Batch(extra_info={"metrics": {"r2_5/expert_overlap": [0.75]}})),
+        update_actor=Mock(return_value={"metrics": {"mfu": [0.2]}}),
+    )
+    trainer = SimpleNamespace(
+        config=config,
+        global_steps=2 if observe else 1,
+        actor_rollout_wg=worker,
+        parameter_sync_step=4,
+        local_trigger_step=1,
+        trainer_mode="separate_async",
+    )
+    namespace = dict(
+        copy=copy,
+        torch=torch,
+        tu=tu,
+        sample_decomposition_sessions=sample_decomposition_sessions,
+        token_flip_config=token_flip_config,
+        tq=queue,
+        DataProto=lambda batch: SimpleNamespace(batch=batch),
+        response_from_nested=lambda values, mask: values,
+        agg_loss=lambda loss_mat, **kwargs: loss_mat.mean(),
+        calculate_debug_metrics=lambda data: {},
+        rename_dict=rename_dict,
+        is_distillation_enabled=lambda config: False,
+    )
+    prepare = _method("_prepare_logprob_decomposition", namespace)
+    trainer._prepare_logprob_decomposition = lambda batch: prepare(trainer, batch)
+    metrics = {}
+    _method("_compute_old_log_prob", namespace)(trainer, batch, metrics)
+    worker.compute_log_prob.assert_called_once()
+    assert "routed_experts" in worker.compute_log_prob.call_args.args[0].fields
+    assert worker.compute_log_prob.call_args.args[0].extra_info.get("r3_collect_old_replay", False) == observe
+    assert ("old_native_experts" in queue.kv_batch_get.call_args.kwargs["select_fields"]) == (not locked)
+    assert metrics["r2_5/old_expert_overlap"] == 0.75
+    _method("_update_actor", namespace)(trainer, batch, metrics)
+    worker.update_actor.assert_called_once()
+    sent = worker.update_actor.call_args.args[0]
+    assert ("r25_old_experts" if locked else "routed_experts") in sent.fields
+    assert ("routed_experts" in sent.extra_info.get("tq_exclude_fields", ())) == (locked and not observe)
+    assert ("r25_old_experts" in sent.fields) == locked
+    assert ("r3_old_replay_log_probs" in sent.fields) == observe
+    assert sent.extra_info.get("r3_native_training", False) == observe
+    assert ("token_flip_config" in sent.extra_info) == observe
+    if observe:
+        assert "routed_experts" in sent.fields
+    assert batch.fields == ["input_ids"] and "tq_exclude_fields" not in batch.extra_info
 
 
 def test_v1_actor_update_keeps_requested_wandb_namespaces():
@@ -150,7 +244,9 @@ def test_v1_actor_update_keeps_requested_wandb_namespaces():
         "mfu": [[0.4]],
     }
     update_worker = Mock(return_value={"metrics": worker_metrics})
-    trainer = SimpleNamespace(config=_config(), actor_rollout_wg=SimpleNamespace(update_actor=update_worker))
+    trainer = SimpleNamespace(
+        config=_config(), global_steps=1, actor_rollout_wg=SimpleNamespace(update_actor=update_worker)
+    )
     update = _method("_update_actor", dict(rename_dict=rename_dict, is_distillation_enabled=lambda config: False))
     metrics = {}
     assert update(trainer, batch, metrics) is batch
@@ -183,6 +279,7 @@ def test_v1_parameter_and_hidden_metrics_reach_tensorboard_and_wandb(tmp_path, m
     output = {"metrics": {key: [[value]] for key, value in expected.items()} | {"mfu": [[0.1]]}}
     trainer = SimpleNamespace(
         config=_config(),
+        global_steps=1,
         actor_rollout_wg=SimpleNamespace(update_actor=Mock(return_value=output)),
     )
     update = _method("_update_actor", dict(rename_dict=rename_dict, is_distillation_enabled=lambda config: False))
@@ -206,3 +303,41 @@ def test_v1_parameter_and_hidden_metrics_reach_tensorboard_and_wandb(tmp_path, m
         event = events.Scalars(key)[0]
         assert event.step == 17
         assert event.value == value
+
+
+def test_v1_preserves_globally_reduced_drift_metrics():
+    from verl.utils.megatron.router_replay_utils import format_drift_metrics
+
+    # Counts have already been merged over TP×PP and DP×CP. Every collected
+    # DP output now carries the same ratios, which V1 must not sum again.
+    stats = dict(
+        total=100,
+        exact_match=10,
+        overlap_sum=10,
+        topk=1,
+        mismatch_tokens=90,
+        topk_regret_sum=360,
+        topk_regret_sq_sum=1800,
+        topk_regret_absmax=6,
+        topk_regret_max=6,
+        first_mismatch_tokens=90,
+        first_mismatch_layer_counts={0: 90},
+    )
+    worker_metrics = {}
+    for prefix in ("routing_drift", "routing_drift/policy"):
+        worker_metrics.update({key: [value, value] for key, value in format_drift_metrics(stats, prefix).items()})
+    worker_metrics["mfu"] = [[0.4]]
+    trainer = SimpleNamespace(
+        config=_config(),
+        global_steps=1,
+        actor_rollout_wg=SimpleNamespace(update_actor=Mock(return_value={"metrics": worker_metrics})),
+    )
+    update = _method("_update_actor", dict(rename_dict=rename_dict, is_distillation_enabled=lambda config: False))
+    metrics = {}
+    update(trainer, _Batch(extra_info={}), metrics)
+    for prefix in ("routing_drift", "routing_drift_policy"):
+        assert metrics[f"{prefix}/exact_match_acc"] == pytest.approx(0.1)
+        assert metrics[f"{prefix}/topk_regret_mean"] == 4
+        assert metrics[f"{prefix}/topk_regret_std"] == 2
+        assert metrics[f"{prefix}/topk_regret_max"] == 6
+    assert not any("first_mismatch" in key for key in metrics)
