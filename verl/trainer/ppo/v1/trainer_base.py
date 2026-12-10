@@ -20,6 +20,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from functools import partial
 from pprint import pprint
 from typing import Any, Optional
@@ -311,14 +312,41 @@ class PPOTrainer(ABC):
         wg_kwargs["device_name"] = self.config.trainer.device
         logger.info(f"worker group kwargs: {wg_kwargs}")
 
+        v1 = self.config.trainer.v1
+        step = v1.get("actor_nsys_step")
+        self.actor_nsys_target = None
+        if step is not None:
+            local = v1.get("actor_nsys_local", 0)
+            if not v1.get("r3_nsys_ranks") or type(step) is not int or step < 1:
+                raise ValueError("actor_nsys_step requires a positive step and nonempty r3_nsys_ranks")
+            if type(local) is not int or not 0 <= local < self.parameter_sync_step:
+                raise ValueError(f"actor_nsys_local must be in [0, {self.parameter_sync_step})")
+            self.actor_nsys_target = (step, local)
+
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
             if not class_dict:
                 continue
             worker_dict_cls = create_colocated_worker_cls(class_dict=class_dict)
+            group_kwargs = wg_kwargs
+            ranks = self.config.trainer.v1.get("r3_nsys_ranks")
+            if ranks and str(actor_role) in class_dict:
+                from verl.utils.megatron.r3_profile import nsys_worker_options
+
+                if wg_kwargs.get("profile_steps"):
+                    raise ValueError("Actor capture cannot share a global profiler window")
+                group_kwargs = {
+                    **wg_kwargs,
+                    **nsys_worker_options(
+                        ranks,
+                        resource_pool.world_size,
+                        self.config.trainer.default_local_dir,
+                        full_update=self.actor_nsys_target is not None,
+                    ),
+                }
             wg_dict = RayWorkerGroup(
                 resource_pool=resource_pool,
                 ray_cls_with_init=worker_dict_cls,
-                **wg_kwargs,
+                **group_kwargs,
             )
             spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
             all_wg.update(spawn_wg)
@@ -1984,7 +2012,14 @@ class PPOTrainer(ABC):
         }
         batch.extra_info.update(extra_info)
 
-        output: TensorDict = self.actor_rollout_wg.update_actor(batch)
+        actor_batch = batch
+        target = getattr(self, "actor_nsys_target", None)
+        if target is not None and target == (self.global_steps, self.local_trigger_step):
+            # Keep the one-shot capture label off metadata reused outside this Actor dispatch.
+            actor_batch = copy(batch)
+            actor_batch.extra_info = dict(batch.extra_info)
+            actor_batch.extra_info["actor_nsys_label"] = f"step={self.global_steps} local={self.local_trigger_step}"
+        output: TensorDict = self.actor_rollout_wg.update_actor(actor_batch)
 
         output = rename_dict(
             output["metrics"],

@@ -471,6 +471,7 @@ class RayWorkerGroup(WorkerGroup):
         self.device_name = kwargs.get("device_name", "cuda")
         self.profile_steps = kwargs.get("profile_steps", None)
         self.worker_nsight_options = kwargs.get("worker_nsight_options", None)
+        self.nsight_by_rank = kwargs.get("nsight_by_rank", {})
         self.customized_worker_env = kwargs.get("worker_env", {})
         if self.worker_nsight_options is not None and self.worker_nsight_options["capture-range-end"] is None:
             self.worker_nsight_options["capture-range-end"] = f"repeat-shutdown:{6 * len(self.profile_steps)}"
@@ -686,6 +687,8 @@ class RayWorkerGroup(WorkerGroup):
             }
         else:
             runtime_env = {"env_vars": env_vars}
+        if rank in self.nsight_by_rank:
+            runtime_env["nsight"] = self.nsight_by_rank[rank]
         ray_cls_with_init.update_options({"runtime_env": runtime_env, "name": name})
 
         if detached:

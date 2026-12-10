@@ -37,6 +37,7 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_device_name, get_torch_device, set_expandable_segments
 from verl.utils.distributed import initialize_global_process_group_ray, set_numa_affinity
 from verl.utils.flops_counter import FlopsCounter
+from verl.utils.gpu_memory_diagnostics import log_gpu_memory_diagnostics
 from verl.utils.import_utils import import_external_libs
 from verl.utils.memory_utils import aggressive_empty_cache
 from verl.utils.metric.utils import Metric
@@ -746,8 +747,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="red", role="actor_update", scheduled=True)
     @_with_routing_replay_flag(enabled=True, observe_drift=True)
     def update_actor(self, data: TensorDict) -> TensorDict:
-        output = self.actor.train_mini_batch(data=data)
-        return output.cpu() if output is not None else None
+        from verl.utils.megatron.r3_profile import capture_actor_update
+
+        with capture_actor_update(tu.get_non_tensor_data(data, "actor_nsys_label", None)):
+            output = self.actor.train_mini_batch(data=data)
+            return output.cpu() if output is not None else None
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
@@ -803,6 +807,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         set_expandable_segments(False)
         get_torch_device().empty_cache()
         log_gpu_memory_usage("Before resume weights", logger=logger)
+        log_gpu_memory_diagnostics("naive/before_resume_weights", worker=self)
 
         # 1. resume rollout memory (weights were released during sleep)
         # sleep_level=1 (adapter mode) in SGLang never released weights, so do not resume them.
@@ -848,6 +853,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         get_torch_device().synchronize()
         get_torch_device().empty_cache()
         log_gpu_memory_usage("After offload model to cpu", logger=logger)
+        log_gpu_memory_diagnostics("naive/after_offload", worker=self)
 
         # 4. resume kv_cache
         if self.config.rollout.free_cache_engine:

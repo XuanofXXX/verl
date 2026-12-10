@@ -1168,8 +1168,9 @@ def get_transformer_layer_offset(pipeline_rank, vp_stage, config: TransformerCon
 
 
 def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
-    from megatron.core.distributed import finalize_model_grads
     from megatron.core.utils import get_model_config
+
+    from verl.utils.megatron.grad_finalize import finalize_model_grads, trace_finish_grad_sync, tracing_enabled
 
     try:
         from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel as megatron_FSDP
@@ -1181,6 +1182,8 @@ def register_megatron_training_hooks(model: list[torch.nn.Module], optimizer):
         config = get_model_config(one_model)
         config.grad_scale_func = optimizer.scale_loss
         config.finalize_model_grads_func = finalize_model_grads
+        if tracing_enabled():
+            one_model.finish_grad_sync = trace_finish_grad_sync(one_model.finish_grad_sync)
 
         overlap_param_gather = getattr(optimizer.config, "overlap_param_gather", False)
         overlap_grad_reduce = getattr(one_model.ddp_config, "overlap_grad_reduce", False)

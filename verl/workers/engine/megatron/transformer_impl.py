@@ -772,7 +772,26 @@ class MegatronEngine(BaseEngine):
         # use use_contiguous_buffers_in_local_ddp and no overlap_dp_param_comm
         for chunk in self.module:
             # if use distributed optimizer, zero grad buffer will be handled by optimizer
-            chunk.zero_grad_buffer()
+            try:
+                chunk.zero_grad_buffer()
+            except AssertionError:
+                for kind in ("bucket_groups", "expert_parallel_bucket_groups"):
+                    for index, group in enumerate(getattr(chunk, kind, ())):
+                        ready = getattr(group, "per_param_grad_ready_counts", {})
+                        if getattr(group, "is_first_batch", False) and ready:
+                            missing = group.params.difference(ready)
+                            if missing:
+                                names = [name for name, param in chunk.named_parameters() if param in missing]
+                                logger.error(
+                                    "First backward missing grad-ready hooks: rank=%s %s[%d] missing=%d/%d names=%s",
+                                    torch.distributed.get_rank(),
+                                    kind,
+                                    index,
+                                    len(missing),
+                                    len(group.params),
+                                    names,
+                                )
+                raise
 
     def train_batch(self, data: TensorDict, loss_function: Callable) -> Any:
         """Attach selected optimizer/module-output diagnostics to worker metrics."""
@@ -851,7 +870,9 @@ class MegatronEngine(BaseEngine):
         )
         # prepare_grads is invoked exactly once by Megatron's own step. The
         # observer runs after reduce-scatter/unscaling and before clipping.
-        with collector.observe() if collector is not None else nullcontext():
+        from verl.utils.megatron.grad_finalize import trace_stage
+
+        with trace_stage("optimizer_step"), collector.observe() if collector is not None else nullcontext():
             update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
         if collector is not None and update_successful:
             self._optimizer_step_metrics = collector.finish()
@@ -897,10 +918,15 @@ class MegatronEngine(BaseEngine):
             if optimizer and self.optimizer is not None:
                 load_megatron_optimizer(self.optimizer)
         elif device == "cpu":
+            from verl.utils.gpu_memory_diagnostics import log_gpu_memory_diagnostics
+
+            log_gpu_memory_diagnostics("megatron/before_offload", engine=self)
             if model:
                 offload_megatron_model_to_cpu(self.module)
+            log_gpu_memory_diagnostics("megatron/after_model_offload", engine=self)
             if optimizer and self.optimizer is not None:
                 offload_megatron_optimizer(self.optimizer)
+            log_gpu_memory_diagnostics("megatron/after_offload", engine=self)
         else:
             raise ValueError(f"Invalid device type: {device}")
 
@@ -1192,15 +1218,25 @@ class MegatronEngine(BaseEngine):
 
         # TODO: we may use the new schedule instead
         # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=batch_generator,
-            model=self.module,
-            num_microbatches=n_micro_batch,
-            seq_length=1,  # the communication shape is obtained via p2p comm
-            micro_batch_size=1,  # the communication shape is obtained via p2p comm
-            forward_only=forward_only,
-        )
+        from verl.utils.megatron.grad_finalize import trace_stage, trace_update_stage
+        from verl.utils.megatron.r3_profile import profile_schedule
+
+        label = tu.get_non_tensor_data(data, "r3_balance_label", None)
+        with (
+            trace_stage(f"schedule forward_only={forward_only} micro_batches={n_micro_batch}"),
+            profile_schedule(
+                self, forward_step, label, forward_only, mpu.get_expert_model_parallel_rank() if label else None
+            ) as scheduled_forward,
+        ):
+            losses_reduced = forward_backward_func(
+                forward_step_func=scheduled_forward,
+                data_iterator=batch_generator,
+                model=self.module,
+                num_microbatches=n_micro_batch,
+                seq_length=1,  # the communication shape is obtained via p2p comm
+                micro_batch_size=1,  # the communication shape is obtained via p2p comm
+                forward_only=forward_only,
+            )
         self._collect_rspo_reference_active = False
         native_baseline_active = self._native_baseline_active
         self._native_baseline_active = False
@@ -1273,12 +1309,13 @@ class MegatronEngine(BaseEngine):
 
         output = {}
         if mpu.is_pipeline_last_stage(ignore_virtual=True):
-            if dcp_group is not None:
-                output = postprocess_dynamic_cp_batch(
-                    losses_reduced, len(data), dcp_group, include_model_output=self.is_mp_src_rank_with_outputs()
-                )
-            else:
-                output = postprocess_batch_func(output_lst=losses_reduced, indices=indices, data=data)
+            with trace_update_stage("postprocess_batch"):
+                if dcp_group is not None:
+                    output = postprocess_dynamic_cp_batch(
+                        losses_reduced, len(data), dcp_group, include_model_output=self.is_mp_src_rank_with_outputs()
+                    )
+                else:
+                    output = postprocess_batch_func(output_lst=losses_reduced, indices=indices, data=data)
             if record_r2_routes and dcp_group is None:
                 output["model_output"]["routed_experts"] = layers_topk_idx
             if native_baseline_active and dcp_group is None:
