@@ -75,7 +75,11 @@ class CodeContestsExecutionTool(BaseTool):
 
     def _evaluate(self, code, public, cancel_event):
         queued = time.monotonic()
-        with evaluation_slot(queue_timeout=self.queue_timeout, cancel_event=cancel_event):
+        with evaluation_slot(
+            queue_timeout=self.queue_timeout,
+            cancel_event=cancel_event,
+            metadata={"scope": "tool", "total": len(public["inputs"])},
+        ) as diagnostics:
             queue_seconds = time.monotonic() - queued
             started = time.monotonic()
             passed = evaluated = 0
@@ -90,6 +94,7 @@ class CodeContestsExecutionTool(BaseTool):
                 output_limit_mb=self.output_limit_mb,
                 diagnostic_chars=self.diagnostic_chars,
                 cancel_event=cancel_event,
+                progress_callback=diagnostics.update,
             ):
                 evaluated += 1
                 passed += int(result["passed"])

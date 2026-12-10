@@ -24,7 +24,7 @@ def extract_code(completion):
     return blocks[-1].strip() if blocks else None
 
 
-def evaluate(code, cases, *, timeout=10, memory_limit_mb=1024, stop_on_failure=False):
+def evaluate(code, cases, *, timeout=10, memory_limit_mb=1024, stop_on_failure=False, progress_callback=None):
     if isinstance(cases, str):
         cases = json.loads(cases)
     if not cases.get("inputs") or len(cases["inputs"]) != len(cases.get("outputs", [])):
@@ -40,6 +40,7 @@ def evaluate(code, cases, *, timeout=10, memory_limit_mb=1024, stop_on_failure=F
         memory_limit_mb=memory_limit_mb,
         stop_on_failure=stop_on_failure,
         failure_details=failures,
+        progress_callback=progress_callback,
     )
     passed = sum(result is True for result in results)
     total = len(local_cases["inputs"])

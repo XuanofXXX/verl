@@ -4,6 +4,9 @@ _target_: verl.workers.config.RewardConfig
 # we launch num_workers reward managers to parallelize the reward computation
 num_workers: 8
 
+# Environment passed to Ray reward loop workers and their subprocesses.
+worker_env_vars: {}
+
 # custom reward function definition
 custom_reward_function:
   # The path to the file containing your customized reward function.

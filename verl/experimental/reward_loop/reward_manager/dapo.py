@@ -60,6 +60,14 @@ class DAPORewardManager(RewardManagerBase):
         data_source = data_item.non_tensor_batch["data_source"]
         ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
         extra_info = data_item.non_tensor_batch.get("extra_info", {})
+        # V1 sends the final submission separately from the decoded transcript.
+        # Keep per-session metadata out of the shared prompt dictionary.
+        tool_fields = data_item.non_tensor_batch.get("tool_extra_fields")
+        if tool_fields and "last_assistant_response" in tool_fields:
+            extra_info = {**(extra_info or {}), **tool_fields}
+            for key in ("uid", "session_id"):
+                if key in data_item.non_tensor_batch:
+                    extra_info[key] = data_item.non_tensor_batch[key]
 
         response_str = await self.loop.run_in_executor(
             None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)

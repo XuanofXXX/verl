@@ -4,7 +4,7 @@ tools:
       type: native
       timeout: 5
       total_timeout: 30
-      queue_timeout: 60
+      queue_timeout: 600
       memory_limit_mb: 1024
       output_limit_mb: 1
       diagnostic_chars: 512

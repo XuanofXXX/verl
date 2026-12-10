@@ -146,3 +146,145 @@ def test_first_failure_diagnostics(code, reason):
         assert "ValueError: diagnostic test" in failure["stderr"]
     else:
         assert failure["stdout"] == "bad\n"
+
+
+def test_short_evaluation_logs_only_release(tmp_path, caplog):
+    with evaluation_slot(tmp_path, concurrency=1, metadata={"uid": "short"}):
+        assert json.loads((tmp_path / "slot-0.lock").read_text())["uid"] == "short"
+    events = [record.message for record in caplog.records if record.message.startswith("CodeContests evaluator ")]
+    assert len(events) == 1
+    assert events[0].startswith("CodeContests evaluator released ")
+    assert '"queue_seconds"' in events[0] and '"execution_seconds"' in events[0]
+
+
+def test_queue_timeout_reports_active_owner_and_clears_metadata(tmp_path, caplog):
+    with evaluation_slot(tmp_path, concurrency=1, metadata={"uid": "owner", "session_id": 3}):
+        with pytest.raises(TimeoutError):
+            with evaluation_slot(tmp_path, concurrency=1, queue_timeout=0.01, metadata={"uid": "waiter"}):
+                pass
+        holders = [r.message for r in caplog.records if "evaluator slot_holder " in r.message]
+        assert len(holders) == 1
+        snapshot = json.loads(holders[0].split("evaluator slot_holder ")[1])
+        assert snapshot["uid"] == "waiter"
+        assert snapshot["holder"]["uid"] == "owner"
+        assert snapshot["holder"]["session_id"] == 3
+        assert snapshot["holder"]["pid"] == os.getpid()
+    assert (tmp_path / "slot-0.lock").read_text() == ""
+
+
+def test_progress_heartbeat_and_thread_cleanup(tmp_path, caplog, monkeypatch):
+    import threading
+
+    from examples.codecontests import diagnostics
+
+    monkeypatch.setattr(diagnostics, "HEARTBEAT_SECONDS", 0.01)
+    reported = threading.Event()
+    original = diagnostics.EvaluationDiagnostics._heartbeat
+
+    def heartbeat(self, slot):
+        original(self, slot)
+        snapshot = json.loads((tmp_path / "slot-0.lock").read_text())
+        if snapshot.get("test_index") == 17 and snapshot["uid"] == "slow":
+            reported.set()
+
+    monkeypatch.setattr(diagnostics.EvaluationDiagnostics, "_heartbeat", heartbeat)
+    with pytest.raises(RuntimeError, match="scoring failed"):
+        with evaluation_slot(tmp_path, concurrency=1, metadata={"uid": "slow"}) as tracker:
+            tracker.update(phase="test", test_index=17, evaluated=17)
+            assert reported.wait(2)
+            raise RuntimeError("scoring failed")
+    assert "CodeContests evaluator progress " not in caplog.text
+    assert not tracker.thread.is_alive()
+    assert '"test_index": 17' in caplog.text
+    assert "evaluator failed" in caplog.text and "evaluator released" in caplog.text
+    with evaluation_slot(tmp_path, concurrency=1, queue_timeout=0.01):
+        pass
+
+
+def test_waiters_enter_in_order_and_reap_abandoned_ticket(tmp_path):
+    import time
+
+    order = []
+
+    def enter(i):
+        with evaluation_slot(tmp_path, concurrency=1, queue_timeout=5):
+            order.append(i)
+
+    # An unlocked ticket is what remains if a queued process dies.
+    abandoned = tmp_path / "wait-00000000000000000000-abandoned"
+    abandoned.touch()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        with evaluation_slot(tmp_path, concurrency=1):
+            assert not abandoned.exists()
+            futures = []
+            for i in range(4):
+                futures.append(pool.submit(enter, i))
+                deadline = time.monotonic() + 3
+                while len(list(tmp_path.glob("wait-*"))) != i + 1:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.005)
+        for future in futures:
+            future.result(timeout=6)
+    assert order == list(range(4))
+    assert not list(tmp_path.glob("wait-*"))
+
+
+@pytest.mark.parametrize("fast", ["0", "1"])
+def test_solution_startup_preserves_imports_exit_and_fresh_state(monkeypatch, fast):
+    from examples.codecontests.local_runner import iter_test_results
+
+    monkeypatch.setenv("CODECONTESTS_FAST_START", fast)
+    code = """import os, sys, fractions, numpy
+assert sys.flags.isolated and len(sys.argv) == 1
+assert not os.path.exists('previous')
+open('previous', 'w').close()
+print(fractions.Fraction(2, 4), numpy.sum([1, 2]))
+exit(0)
+"""
+    cases = {"inputs": ["", ""], "outputs": ["1/2 3", "1/2 3"]}
+    results = list(iter_test_results(code, cases))
+    assert all(result["passed"] for result in results), results
+
+
+@pytest.mark.parametrize("fast", ["0", "1"])
+def test_judge_interpreter_applies_to_solution_and_checker_only(tmp_path, monkeypatch, fast):
+    from examples.bytedance_codecontests import checker
+    from examples.codecontests.local_runner import iter_test_results
+
+    worker = sys.executable
+    executable = tmp_path / "judge-python"
+    executable.symlink_to(worker)
+    monkeypatch.setenv("CODECONTESTS_PYTHON", str(executable))
+    monkeypatch.setenv("CODECONTESTS_FAST_START", fast)
+    cases = {"inputs": [""], "outputs": [str(executable)]}
+    result = next(iter_test_results("import sys; print(sys.executable)", cases))
+    assert result["passed"], result
+
+    launches = []
+    original = subprocess.Popen
+
+    def record(command, *args, **kwargs):
+        launches.append(command[0])
+        return original(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    status, _ = checker._run(["/bin/true"], tmp_path, timeout=5)
+    assert status == 0
+    assert launches == [str(executable)]
+    assert sys.executable == worker
+
+
+def test_invalid_judge_interpreter_is_infrastructure_error(tmp_path, monkeypatch):
+    from examples.codecontests.judge_python import judge_python
+
+    monkeypatch.delenv("CODECONTESTS_PYTHON", raising=False)
+    assert judge_python() == sys.executable
+    monkeypatch.setenv("CODECONTESTS_PYTHON", "python")
+    with pytest.raises(ValueError, match="absolute path"):
+        judge_python()
+    monkeypatch.setenv("CODECONTESTS_PYTHON", str(tmp_path / "missing"))
+    with pytest.raises(RuntimeError, match="Cannot start"):
+        judge_python()
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: b"2.7.18\0")
+    with pytest.raises(RuntimeError, match="worker uses"):
+        judge_python()

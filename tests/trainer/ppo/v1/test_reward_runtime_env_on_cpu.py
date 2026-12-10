@@ -5,6 +5,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -51,3 +52,23 @@ def test_v1_launch_forwards_reward_runtime_environment(monkeypatch, tmp_path, ov
     assert actual["env_vars"]["TRANSFER_QUEUE_ENABLE"] == "1"
     assert "/.cache/" in actual["excludes"]
     assert "/benchmark/harbor_me2b/runs/" in actual["excludes"]
+
+
+@pytest.mark.parametrize("math_run", [False, True])
+def test_reward_worker_env_is_scoped_to_actor(monkeypatch, math_run):
+    from verl.experimental.reward_loop import reward_loop
+
+    root = Path(__file__).resolve().parents[4]
+    flag = "VERL_SKIP_RUNTIME_CACHE_ISOLATION"
+    overrides = [f"++reward.worker_env_vars.{flag}='1'"] if math_run else []
+    with initialize_config_dir(config_dir=str(root / "verl/trainer/config"), version_base=None):
+        config = compose(config_name="ppo_megatron_trainer", overrides=[*overrides, "reward.num_workers=1"])
+    actor = Mock()
+    node = {"Alive": True, "NodeID": "01" * 28, "Resources": {"CPU": 1}}
+    ray = SimpleNamespace(remote=lambda cls: actor, nodes=lambda: [node], util=reward_loop.ray.util)
+    monkeypatch.setattr(reward_loop, "ray", ray)
+    reward_loop.RewardLoopManager(config)
+
+    expected = {"env_vars": {flag: "1"}} if math_run else None
+    assert actor.options.call_args.kwargs["runtime_env"] == expected
+    assert flag not in OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars", default={})

@@ -19,9 +19,16 @@ from examples.codecontests.local_reward import compute_score as score_submission
 
 
 def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kwargs):
+    if data_source == "livecodebench_v6":
+        from examples.codecontests.livecodebench_reward import compute_score as score_validation
+
+        return score_validation(data_source, solution_str, ground_truth, extra_info, **kwargs)
+
     extra_info = extra_info or {}
     if "last_assistant_response" not in extra_info:
-        raise ValueError("Use the CodeContests agent_loop.yaml and reward-loop naive manager for multi-turn scoring")
+        raise ValueError(
+            "Multi-turn scoring requires last_assistant_response from examples/codecontests/agent_loop.yaml"
+        )
     if extra_info.get("codecontests_execution_error"):
         detail = extra_info.get("codecontests_execution_error_detail", "original error unavailable")
         raise RuntimeError(f"CodeContests execution infrastructure failed; refusing a misleading reward: {detail}")

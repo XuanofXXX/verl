@@ -56,7 +56,11 @@ async def run_loop(responses, response_length=12000):
     async def generate(**kwargs):
         prompts.append(tokenizer.decode(kwargs["prompt_ids"]))
         ids = tokenizer.encode(next(remaining))
-        return TokenOutput(token_ids=ids, log_probs=[-0.1] * len(ids))
+        assert kwargs["priority"] == 7
+        if len(prompts) > 1:
+            assert kwargs["sampling_params"]["max_tokens"] == response_length - (len(prompts[-1]) - len(prompts[0]))
+        routes = np.full((len(prompts[-1]) + len(ids) - 1, 1, 1), len(prompts))
+        return TokenOutput(token_ids=ids, log_probs=[-0.1] * len(ids), routed_experts=routes)
 
     # Skip only heavyweight model/dataset wiring; exercise the production state machine and CT.
     loop = ToolAgentLoop.__new__(ToolAgentLoop)
@@ -80,6 +84,7 @@ async def run_loop(responses, response_length=12000):
     loop.emit_last_assistant_response = True
     output = await loop.run(
         {},
+        priority=7,
         raw_prompt=[{"role": "user", "content": "Add two integers."}],
         tools_kwargs={
             tool.name: {"create_kwargs": {"public_tests": {"inputs": ["2 3\n"], "outputs": ["5\n"]}}},
@@ -100,6 +105,9 @@ def test_wrong_code_feedback_repair_and_loss_mask():
         "```python\nprint(sum(map(int, input().split())))\n```",
     ]
     output, prompts = asyncio.run(run_loop(turns))
+    assert len(output.routed_experts) == len(output.prompt_ids) + len(output.response_ids) - 1
+    assert np.all(output.routed_experts[: len(prompts[0]) + len(turns[0]) - 1] == 1)
+    assert set(output.routed_experts.flatten()) == {1, 2, 3}
     assert "ValueError: repair me" in prompts[1]
     assert '"all_passed": true' in prompts[2]
     assert output.extra_fields["last_assistant_response"] == turns[-1]

@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Any, Optional
 from uuid import uuid4
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -73,6 +74,7 @@ class AgentData:
         self.audio_data = audio_data
         self.mm_processor_kwargs = mm_processor_kwargs or {}
         self.metrics = metrics
+        self.priority = 0
         self.request_id = request_id
         self.tools_kwargs = tools_kwargs
 
@@ -156,6 +158,8 @@ class ToolAgentLoop(AgentLoopBase):
             request_id=request_id,
             tools_kwargs=tools_kwargs,
         )
+
+        agent_data.priority = int(priority)
 
         # Per-sample tool selection: filter global tools by extra_info.tool_selection
         extra_info = kwargs.get("extra_info", {}) or {}
@@ -251,6 +255,19 @@ class ToolAgentLoop(AgentLoopBase):
         self, agent_data: AgentData, sampling_params: dict[str, Any], ignore_termination: bool = False
     ) -> AgentState:
         """Handle the generating state: generate model response and check for tool calls."""
+        # Tool feedback and earlier answers share the trajectory budget.
+        if not ignore_termination and agent_data.response_mask:
+            remaining = self.response_length - len(agent_data.response_mask)
+            if remaining <= 0:
+                return AgentState.TERMINATED
+            key = (
+                "max_new_tokens"
+                if "max_new_tokens" in sampling_params and "max_tokens" not in sampling_params
+                else "max_tokens"
+            )
+            limit = sampling_params.get(key)
+            sampling_params = {**sampling_params, key: min(limit, remaining) if limit is not None else remaining}
+
         # Inject tool parser stop tokens so generation halts after each tool call
         if self.tool_parser.stop_token_ids:
             stop_token_ids = list(set((sampling_params.get("stop_token_ids") or []) + self.tool_parser.stop_token_ids))
@@ -259,6 +276,7 @@ class ToolAgentLoop(AgentLoopBase):
         with simple_timer("generate_sequences", agent_data.metrics):
             output: TokenOutput = await self.server_manager.generate(
                 request_id=agent_data.request_id,
+                priority=agent_data.priority,
                 prompt_ids=agent_data.prompt_ids,
                 sampling_params=sampling_params,
                 image_data=agent_data.image_data,
@@ -300,7 +318,15 @@ class ToolAgentLoop(AgentLoopBase):
             agent_data.response_logprobs = response_logprobs
 
         if output.routed_experts is not None:
-            agent_data.routed_experts = output.routed_experts
+            # Re-prefill can route earlier tokens differently. Replay the routes
+            # actually used for those tokens, including across weight updates.
+            previous = agent_data.routed_experts
+            routes = output.routed_experts
+            if previous is None:
+                agent_data.routed_experts = routes
+            else:
+                concat = torch.cat if isinstance(previous, torch.Tensor) else np.concatenate
+                agent_data.routed_experts = concat((previous, routes[len(previous) :]))
 
         # Check termination conditions
         if not ignore_termination and len(agent_data.response_mask) >= self.response_length:

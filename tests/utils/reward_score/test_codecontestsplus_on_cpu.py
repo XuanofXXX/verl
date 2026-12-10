@@ -78,6 +78,19 @@ def test_alternative_valid_output_and_wrong_answer(compiler):
     assert reward["score"] == 1
 
 
+def test_checker_runtime_excludes_training_environment(monkeypatch, tmp_path):
+    from examples.bytedance_codecontests.checker import judge_output
+
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/unused/training-libs")
+    monkeypatch.setenv("TRAINING_ONLY", "present")
+    binary = tmp_path / "check-env"
+    binary.write_text(
+        '#!/bin/sh\ntest -z "${LD_LIBRARY_PATH+x}" && test -z "${TRAINING_ONLY+x}" && test "$OMP_NUM_THREADS" = 1\n'
+    )
+    binary.chmod(0o755)
+    assert judge_output(binary, tmp_path)[:2] == (True, "ok")
+
+
 def test_bad_reference_is_infrastructure_error(compiler):
     with pytest.raises(RuntimeError, match="Checker failed \\(3\\)"):
         evaluate("print('1 2')", {"inputs": ["2"], "outputs": ["oops"], "checker": CHECKER})

@@ -30,6 +30,12 @@ export CODECONTESTS_TESTLIB=/absolute/shared/path/testlib.h
 `CXX` 可指定编译器；`CODECONTESTS_CHECKER_CACHE` 可指定可写缓存目录，默认是
 `/tmp/verl-ccplus-checkers-<uid>/`。编译器需要与运行节点的 C++ 运行库兼容。
 
+运行已编译的 checker 时无需设置新开关。启动器沿用选手程序的精简子进程环境，只传入系统
+`PATH`、`LANG=C.UTF-8`、`OMP_NUM_THREADS=1` 和 `VERL_SKIP_RUNTIME_CACHE_ISOLATION=1`。
+父进程仍按 `CODECONTESTS_PYTHON` 选择解释器。子进程不继承训练的 `LD_LIBRARY_PATH`
+和 `LD_PRELOAD`，因而无需在训练脚本中清空这两个变量。编译仍沿用原有环境；找到编译器
+对应的 `libstdc++.so.6` 时，会把它的目录写入 checker 的 RPATH。
+
 ## 调用接口
 
 以下示例读取已有 checker 源码，并检查已经生成的输出；它不会执行模型程序：

@@ -21,25 +21,31 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from concurrent.futures import CancelledError
 from pathlib import Path
 
+from examples.codecontests.judge_python import CHILD_ENV, judge_python
+
 TESTLIB_COMMIT = "1e4e8a24c79c6bad3becbdb5a332ffc352b7d5dd"
 DEFAULT_TESTLIB = Path(__file__).resolve().parents[2] / "data/codecontestsplus_runtime/testlib.h"
 
 
-def _run(command, directory, *, timeout, memory_mb=256, output_mb=1, cancel_event=None):
+class CheckerError(RuntimeError):
+    """The dataset checker ran but could not return a valid verdict."""
+
+
+def _run(command, directory, *, timeout, memory_mb=256, output_mb=1, cancel_event=None, env=None):
     """Bound CPU, address space, output and wall time; reap the entire process group."""
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(
             [
-                sys.executable,
+                judge_python(),
                 "-I",
                 "-B",
-                str(Path(__file__).resolve()),
+                "-S",
+                str(Path(__file__).resolve().with_name("_checker_child.py")),
                 str(memory_mb),
                 str(output_mb),
                 str(max(1, math.ceil(timeout))),
@@ -50,6 +56,7 @@ def _run(command, directory, *, timeout, memory_mb=256, output_mb=1, cancel_even
             stdout=log,
             stderr=log,
             start_new_session=True,
+            env=env if env is not None else {**os.environ, "VERL_SKIP_RUNTIME_CACHE_ISOLATION": "1"},
         )
         deadline = time.monotonic() + timeout
         try:
@@ -109,9 +116,38 @@ def _compatible_header(header):
     return header.replace(signature, signature + overload, 1)
 
 
+def _apply_checker_errata(source: str) -> str:
+    """Validate candidate witnesses before reporting a contradiction with the jury."""
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    if digest == "aea382481091a9c0e1c6a917eb0790142cd445799c553d126d2f8ca0ba4d43f4":  # 435_E Special Graph
+        start = source.index("        // If judge claimed no solution")
+        end = source.index("        // Proceed to validate", start)
+        jury_check = source[start:end]
+        accept = '        quitf(_ok, "Correct coloring");'
+        source = (source[:start] + source[end:]).replace(accept, jury_check + accept)
+    elif digest == "c66cea566dd287ebc157e54a0f6279cf09c20a879475539fda337cf6da23ce9a":  # 1476_E Pattern Matching
+        start = source.index('if (jury_verdict == "NO")')
+        end = source.index(" else {", start)
+        jury_check = source[start:end]
+        # Keep the permutation validation block for every contestant YES.
+        source = source[:start] + source[end + len(" else ") :]
+        accept = 'quitf(_ok, "Contestant\'s solution is correct");'
+        source = source.replace(accept, jury_check + "\n            " + accept)
+    elif digest == "8914f4b5df07bb9d985f46f50883d49a83890d072916d9782f53ed6f8df5ed12":  # 28_A Bender Problem
+        source = source.replace("if (jurySaysYes)", 'if (jurySaysYes || partFirstToken == "YES")')
+        start = source.index('        else if (partFirstToken == "YES")')
+        end = source.index("        else {", start)
+        source = source[:start] + source[end:]
+        accept = 'quitf(_ok, "Correct solution");'
+        jury_check = 'if (!jurySaysYes) quitf(_fail, "Participant found a solution while jury claims none exists");'
+        source = source.replace(accept, jury_check + "\n        " + accept)
+    return source
+
+
 def compile_checker(source):
     if not isinstance(source, str) or not source.strip():
         raise ValueError("Expected nonempty checker C++ source")
+    source = _apply_checker_errata(source)
     header = Path(os.environ.get("CODECONTESTS_TESTLIB", DEFAULT_TESTLIB)).resolve()
     if not header.is_file():
         raise RuntimeError(f"Missing {header}; run python -m examples.bytedance_codecontests.setup_testlib")
@@ -160,28 +196,19 @@ def judge_output(binary, directory, *, deadline=math.inf, cancel_event=None):
             [binary, "stdin", "stdout", "answer"],
             directory,
             timeout=min(5, remaining),
+            env=CHILD_ENV,
             cancel_event=cancel_event,
         )
     except TimeoutError:
         if remaining <= 5:
             return False, "budget_exhausted", ""
-        raise RuntimeError("Checker timed out; refusing to assign a wrong-answer reward") from None
+        raise CheckerError("Checker timed out; refusing to assign a wrong-answer reward") from None
     if status == 0:
         return True, "ok", message
     if status in (101, 102):  # Explicit testlib WA / PE; loader exit 1/2 is NOT a verdict
         return False, "wrong_answer", message
-    raise RuntimeError(f"Checker failed ({status}); this is not a wrong answer: {message}")
-
-
-if __name__ == "__main__":
-    import resource
-
-    memory_mb, output_mb, cpu_seconds, *command = sys.argv[1:]
-    for kind, value in (
-        (resource.RLIMIT_AS, int(memory_mb) * 1024 * 1024),
-        (resource.RLIMIT_CPU, int(cpu_seconds)),
-        (resource.RLIMIT_FSIZE, int(output_mb) * 1024 * 1024),
-        (resource.RLIMIT_CORE, 0),
-    ):
-        resource.setrlimit(kind, (value, value + 1 if kind == resource.RLIMIT_CPU else value))
-    os.execvp(command[0], command)
+    error = f"Checker failed ({status}); this is not a wrong answer: {message}"
+    # Loader and launcher failures can affect every problem on the node.
+    if status in (1, 2, 126, 127):
+        raise RuntimeError(error)
+    raise CheckerError(error)

@@ -17,15 +17,25 @@ import math
 import os
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from concurrent.futures import CancelledError
 from pathlib import Path
 
+from examples.codecontests.judge_python import CHILD_ENV, isolated_environment, judge_python
+
+_CHILD = Path(__file__).resolve().with_name("_solution_child.py")
+
 
 def check_correctness(
-    code, cases, timeout=10, memory_limit_mb=1024, output_limit_mb=8, stop_on_failure=False, failure_details=None
+    code,
+    cases,
+    timeout=10,
+    memory_limit_mb=1024,
+    output_limit_mb=8,
+    stop_on_failure=False,
+    failure_details=None,
+    progress_callback=None,
 ):
     results, statuses = [], []
     for result in iter_test_results(
@@ -35,6 +45,7 @@ def check_correctness(
         memory_limit_mb=memory_limit_mb,
         output_limit_mb=output_limit_mb,
         diagnostic_chars=1024 if failure_details is not None else 0,
+        progress_callback=progress_callback,
     ):
         if failure_details is not None and not result["passed"] and not failure_details:
             failure_details.append(result)
@@ -82,6 +93,7 @@ def iter_test_results(
     diagnostic_chars=1024,
     total_timeout=None,
     cancel_event=None,
+    progress_callback=None,
 ):
     """Yield bounded diagnostics per case, without retaining a suite's full output.
 
@@ -96,13 +108,20 @@ def iter_test_results(
     if len(cases["inputs"]) != len(cases["outputs"]):
         raise ValueError("Expected aligned inputs and outputs")
     output_checker = None
+    if progress_callback is not None:
+        progress_callback(phase="checker_setup", evaluated=0)
     if "checker" in cases:
         from examples.bytedance_codecontests.checker import compile_checker, judge_output
 
         binary = compile_checker(cases["checker"])
         output_checker = lambda directory, **kwargs: judge_output(binary, directory, **kwargs)
     deadline = time.monotonic() + total_timeout if total_timeout is not None else math.inf
+    fast_start = os.environ.get("CODECONTESTS_FAST_START") == "1"
+    executable = judge_python()
+    environment = isolated_environment(executable) if fast_start else ()
     for index, (stdin, expected) in enumerate(zip(cases["inputs"], cases["outputs"], strict=True)):
+        if progress_callback is not None:
+            progress_callback(phase="test", test_index=index, evaluated=index)
         if cancel_event is not None and cancel_event.is_set():
             raise CancelledError("Code execution cancelled")
         started = time.monotonic()
@@ -122,21 +141,23 @@ def iter_test_results(
             ):
                 process = subprocess.Popen(
                     [
-                        sys.executable,
+                        executable,
                         "-I",
                         "-B",
-                        str(Path(__file__).resolve()),
+                        *(["-S"] if fast_start else []),
+                        str(_CHILD),
                         str(solution),
                         str(memory_limit_mb),
                         str(output_limit_mb),
                         str(math.ceil(timeout)),
+                        *environment,
                     ],
                     cwd=work,
                     stdin=source,
                     stdout=stdout,
                     stderr=stderr,
                     start_new_session=True,
-                    env={"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1"},
+                    env=CHILD_ENV,
                 )
                 try:
                     case_deadline = min(started + timeout, deadline)
@@ -190,9 +211,7 @@ def iter_test_results(
                     status = "wrong_answer"
                 # Hide host-specific temporary paths while preserving solution.py line numbers.
                 error_text = _read_excerpt(stderr, diagnostic_chars, tail=True)
-                error_text = error_text.replace(str(directory) + "/", "").replace(
-                    str(Path(__file__).resolve()), "runner.py"
-                )
+                error_text = error_text.replace(str(directory) + "/", "").replace(str(_CHILD), "runner.py")
                 result = {
                     "index": index,
                     "passed": passed,
@@ -206,26 +225,8 @@ def iter_test_results(
                     "checker_message": truncate_text(checker_message, diagnostic_chars),
                 }
         # Close descriptors and remove the directory before yielding (including early-stop callers).
+        if progress_callback is not None:
+            progress_callback(phase="test_complete", evaluated=index + 1, last_status=status)
         yield result
         if status == "budget_exhausted":
             return
-
-
-def _run_child():
-    import resource
-    import runpy
-
-    solution, memory_mb, output_mb, cpu_seconds = sys.argv[1:]
-    for kind, value in (
-        (resource.RLIMIT_AS, int(memory_mb) * 1024 * 1024),
-        (resource.RLIMIT_FSIZE, int(output_mb) * 1024 * 1024),
-        (resource.RLIMIT_CPU, int(cpu_seconds)),
-        (resource.RLIMIT_CORE, 0),
-    ):
-        resource.setrlimit(kind, (value, value + 1 if kind == resource.RLIMIT_CPU else value))
-    sys.argv = [solution]
-    runpy.run_path(solution, run_name="__main__")
-
-
-if __name__ == "__main__":
-    _run_child()

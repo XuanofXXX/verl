@@ -103,3 +103,4 @@ class RewardConfig(BaseConfig):
 
     # sandbox fusion args
     sandbox_fusion: SandboxFusionConfig = field(default_factory=SandboxFusionConfig)
+    worker_env_vars: dict[str, str] = field(default_factory=dict)
