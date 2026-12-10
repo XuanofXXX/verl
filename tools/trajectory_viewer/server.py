@@ -197,18 +197,54 @@ MESSAGE_MARKERS = re.compile(
     r"|(?P<role>^(?:system|user|assistant|tool)\r?$)",
     re.MULTILINE | re.DOTALL,
 )
+LING_MESSAGE_MARKERS = re.compile(
+    r"(?P<fence>^```[^\n]*\n.*?^```[^\n]*$|^~~~[^\n]*\n.*?^~~~[^\n]*$)"
+    r"|(?P<role>\ASYSTEM|HUMAN|ASSISTANT(?=\r?\n<think>))",
+    re.MULTILINE | re.DOTALL,
+)
 
 
-def parse_messages(value, default_role):
+def parse_ling_messages(value, default_role):
+    """Split Ling's decoded headers before parsing potentially unclosed tool tags."""
+    markers = [marker for marker in LING_MESSAGE_MARKERS.finditer(value) if marker["role"] is not None]
+    # Require both headers, including Ling's assistant thinking prefix, so ordinary
+    # uppercase words and examples inside fenced code do not select this format.
+    if not {"HUMAN", "ASSISTANT"}.issubset({marker["role"] for marker in markers}):
+        return None
+    messages, role, end = [], default_role, 0
+
+    def append(content, keep_empty=False):
+        if role == "assistant":
+            # The prompt ends with an empty thinking prefix, not an actual reply.
+            content = re.sub(r"\A\s*<think>\s*</think>", "", content, count=1)
+            if keep_empty and not content.strip():
+                messages.append({"role": role, "content": ""})
+                return
+        messages.extend(parse_messages(content, role, split_roles=False))
+
+    for marker in markers:
+        # An observation after an empty action still represents a rollout turn.
+        append(value[end : marker.start()], keep_empty=marker["role"] == "HUMAN")
+        role = {"SYSTEM": "system", "HUMAN": "user", "ASSISTANT": "assistant"}[marker["role"]]
+        end = marker.end()
+    append(value[end:], keep_empty=default_role == "assistant")
+    return messages
+
+
+def parse_messages(value, default_role, *, split_roles=True):
     if isinstance(value, list) and all(isinstance(m, dict) and "role" in m for m in value):
         messages = []
         for message in value:
-            messages.extend(parse_messages(message.get("content", ""), message["role"]))
+            messages.extend(parse_messages(message.get("content", ""), message["role"], split_roles=False))
             for call in message.get("tool_calls", []):
                 messages.append({"role": "tool_call", "content": call.get("function", call)})
         return messages
     if not isinstance(value, str):
         return [{"role": default_role, "content": value}]
+    if split_roles:
+        ling_messages = parse_ling_messages(value, default_role)
+        if ling_messages is not None:
+            return ling_messages
     messages, role, end = [], default_role, 0
 
     def append(content):
@@ -216,7 +252,11 @@ def parse_messages(value, default_role):
             messages.append({"role": role, "content": content.strip()})
 
     for marker in MESSAGE_MARKERS.finditer(value):
-        if marker["fence"] is not None or (marker["tool"] is not None and role == "system"):
+        if (
+            marker["fence"] is not None
+            or (marker["tool"] is not None and role == "system")
+            or (marker["role"] is not None and not split_roles)
+        ):
             continue
         append(value[end : marker.start()])
         if marker["role"] is not None:
@@ -265,6 +305,8 @@ def render_message(message, number):
         "tool_response": "Tool · 工具反馈",
     }
     title = labels.get(role, role)
+    if role == "assistant" and content == "":
+        title += " · 空回复"
     if message.get("unclosed"):
         title += " · 标签未闭合"
     if role == "tool_call" and isinstance(content, dict):

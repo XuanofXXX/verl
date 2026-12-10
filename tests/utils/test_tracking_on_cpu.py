@@ -17,6 +17,7 @@ import types
 from unittest.mock import MagicMock, call, patch
 
 from verl.utils.tracking import DapoFilteredRewardTableLogger, Tracking, ValidationGenerationsLogger
+from verl.utils.wandb_retry import wait_wandb
 
 
 def test_tracking_finish_finalizes_wandb_once():
@@ -25,7 +26,9 @@ def test_tracking_finish_finalizes_wandb_once():
     tracking._finished = False
 
     tracking.finish(exit_code=1)
+    wait_wandb(timeout=10)
     tracking.finish(exit_code=0)
+    wait_wandb(timeout=10)
 
     tracking.logger["wandb"].finish.assert_called_once_with(exit_code=1)
 
@@ -36,7 +39,9 @@ def test_tracking_finish_finalizes_mlflow_once():
     tracking._finished = False
 
     tracking.finish()
+    wait_wandb(timeout=10)
     tracking.finish()
+    wait_wandb(timeout=10)
 
     tracking.logger["mlflow"].finish.assert_called_once()
 
@@ -50,13 +55,15 @@ def test_dapo_filtered_reward_table_logs_incremental_rows():
 
     with patch.dict(sys.modules, {"wandb": mock_wandb}):
         logger.log(["wandb"], {1.0: 2, 0.0: 3}, step=7)
+        wait_wandb(timeout=10)
         logger.log(["wandb"], {0.0: 4}, step=8)
+        wait_wandb(timeout=10)
 
     mock_wandb.Table.assert_called_once_with(columns=["step", "reward_counts"], log_mode="INCREMENTAL")
     assert table.add_data.call_args_list == [call(7, "0:3, 1:2"), call(8, "0:4")]
     assert mock_wandb.log.call_args_list == [
-        call({"training/filter_groups/filtered_reward_counts": table}, step=7),
-        call({"training/filter_groups/filtered_reward_counts": table}, step=8),
+        call(data={"training/filter_groups/filtered_reward_counts": table}, step=7),
+        call(data={"training/filter_groups/filtered_reward_counts": table}, step=8),
     ]
 
 
@@ -70,15 +77,17 @@ def test_dapo_filtered_reward_table_falls_back_to_full_history():
 
     with patch.dict(sys.modules, {"wandb": mock_wandb}):
         logger.log(["wandb"], {1.0: 2, 0.0: 3}, step=7)
+        wait_wandb(timeout=10)
         logger.log(["wandb"], {0.0: 4}, step=8)
+        wait_wandb(timeout=10)
 
     assert mock_wandb.Table.call_args_list == [
         call(columns=["step", "reward_counts"], data=[[7, "0:3, 1:2"]]),
         call(columns=["step", "reward_counts"], data=[[7, "0:3, 1:2"], [8, "0:4"]]),
     ]
     assert mock_wandb.log.call_args_list == [
-        call({"training/filter_groups/filtered_reward_counts": first_table}, step=7),
-        call({"training/filter_groups/filtered_reward_counts": second_table}, step=8),
+        call(data={"training/filter_groups/filtered_reward_counts": first_table}, step=7),
+        call(data={"training/filter_groups/filtered_reward_counts": second_table}, step=8),
     ]
 
 
@@ -98,6 +107,7 @@ def test_validation_generations_logger_logs_trackio_traces():
             samples=[["question", "answer", 0.5]],
             step=7,
         )
+        wait_wandb(timeout=10)
 
     mock_trackio.Trace.assert_called_once()
     trace_kwargs = mock_trackio.Trace.call_args.kwargs

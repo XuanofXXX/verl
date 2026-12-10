@@ -20,6 +20,7 @@ import json
 import logging
 import os
 from contextlib import contextmanager
+from copy import deepcopy
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -28,6 +29,8 @@ from typing import Any
 
 import orjson
 from packaging.version import Version
+
+from verl.utils.wandb_retry import WandbRetryExhausted, log_wandb, retry_wandb, submit_wandb
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +88,34 @@ class Tracking:
             # Allow overriding the wandb display name via env var, so the run name
             # can be decoupled from `experiment_name` (which also names LOG_DIR / ckpt dir).
             wandb_name = os.environ.get("WANDB_RUN_NAME", experiment_name)
-            wandb.init(project=project_name, name=wandb_name, entity=entity, config=config, settings=settings)
+            # Reuse one ID when an init response is lost after server-side creation.
+            # Preserve explicit resume semantics supplied by the caller.
+            import uuid
+
+            init_kwargs = dict(project=project_name, name=wandb_name, entity=entity, config=config, settings=settings)
+            run_id = os.environ.get("WANDB_RUN_ID")
+            # In particular, let resume=auto resolve the SDK's saved run ID.
+            if run_id or not os.environ.get("WANDB_RESUME"):
+                init_kwargs["id"] = run_id or uuid.uuid4().hex[:8]
+            init_attempt = 0
+
+            def init_wandb():
+                nonlocal init_attempt
+                if init_attempt and not os.environ.get("WANDB_RESUME"):
+                    init_kwargs["resume"] = "allow"
+                init_attempt += 1
+                return wandb.init(**init_kwargs)
+
+            def initialize():
+                try:
+                    retry_wandb("init", init_wandb, reset=lambda: wandb.teardown(exit_code=0))
+                except WandbRetryExhausted:
+                    logger.warning("W&B online initialization exhausted retries; recording this run offline")
+                    wandb.teardown(exit_code=0)
+                    init_kwargs.pop("resume", None)
+                    wandb.init(**init_kwargs, mode="offline")
+
+            self._wandb_init_future = submit_wandb(initialize)
             self.logger["wandb"] = wandb
 
         if "trackio" in default_backend:
@@ -199,17 +229,27 @@ class Tracking:
     def log(self, data, step, backend=None):
         for default_backend, logger_instance in self.logger.items():
             if backend is None or default_backend in backend:
-                logger_instance.log(data=data, step=step)
+                if default_backend == "wandb":
+                    log_wandb(logger_instance, deepcopy(data), step)
+                else:
+                    logger_instance.log(data=data, step=step)
 
     def finish(self, exit_code: int = 0):
-        """Flush and finalize every configured backend exactly once."""
+        """Finalize each backend once; W&B drains and finishes in its worker."""
         if getattr(self, "_finished", False):
             return
         self._finished = True
         loggers = getattr(self, "logger", {})
 
         if "wandb" in loggers:
-            loggers["wandb"].finish(exit_code=exit_code)
+
+            def finish_wandb():
+                try:
+                    retry_wandb("finish", lambda: loggers["wandb"].finish(exit_code=exit_code))
+                except WandbRetryExhausted:
+                    logger.warning("W&B finish failed; retain the local run directory for later synchronization")
+
+            submit_wandb(finish_wandb)
         if "swanlab" in loggers:
             loggers["swanlab"].finish()
         if "vemlp_wandb" in loggers:
@@ -699,9 +739,10 @@ class ValidationGenerationsLogger:
     def log_generations_to_wandb(self, samples, step):
         import wandb
 
-        self._log_generations_to_wandb(samples, step, wandb)
+        samples = deepcopy(samples)
+        submit_wandb(lambda: self._log_generations_to_wandb(samples, step, wandb, retry=True))
 
-    def _log_generations_to_wandb(self, samples, step, wandb):
+    def _log_generations_to_wandb(self, samples, step, wandb, retry=False):
         """Log samples to wandb as a table"""
 
         # Create column names for all samples
@@ -727,7 +768,15 @@ class ValidationGenerationsLogger:
 
         # Update reference and log
         if wandb.run is not None:
-            wandb.log({"val/generations": new_table}, step=step)
+            if retry:
+                log_wandb(
+                    wandb,
+                    {"val/generations": new_table},
+                    step,
+                    fallback={"key": "val/generations", "columns": columns, "rows": [row_data]},
+                )
+            else:
+                wandb.log({"val/generations": new_table}, step=step)
         self.validation_table = new_table
 
     def log_generations_to_swanlab(self, samples, step):
@@ -880,10 +929,12 @@ class DapoFilteredRewardTableLogger:
     def log(self, loggers, reward_counts: dict, step: int):
         """reward_counts maps metric value -> count for this step (already merged across mini-batches)."""
         if "wandb" in loggers:
-            self._log_to_wandb(reward_counts, step)
+            import wandb
 
-    def _log_to_wandb(self, reward_counts: dict, step: int):
-        import wandb
+            reward_counts = dict(reward_counts)
+            submit_wandb(lambda: self._log_to_wandb(reward_counts, step, wandb))
+
+    def _log_to_wandb(self, reward_counts: dict, step: int, wandb):
 
         if wandb.run is None:
             return
@@ -910,4 +961,13 @@ class DapoFilteredRewardTableLogger:
             self._rows.append([step, counts_text])
             table = wandb.Table(columns=columns, data=list(self._rows))
 
-        wandb.log({"training/filter_groups/filtered_reward_counts": table}, step=step)
+        log_wandb(
+            wandb,
+            {"training/filter_groups/filtered_reward_counts": table},
+            step,
+            fallback={
+                "key": "training/filter_groups/filtered_reward_counts",
+                "columns": columns,
+                "rows": [[step, counts_text]],
+            },
+        )

@@ -18,6 +18,9 @@ Each nonempty JSONL line must be an object. Supported fields include
 `input`/`prompt`, `output`/`response`, `score`, `step`, `uid`,
 `num_turn`/`num_turns`/`__num_turns__` and `failure_reason`.
 Prompts and responses may contain text or lists of role/content messages.
+Decoded conversations support Qwen's standalone lowercase role names and Ling's
+compact `SYSTEM…HUMAN…ASSISTANT\n<think>…` headers. Empty Ling thinking prefixes
+are hidden in the reading view; the original JSON remains available unchanged.
 
 The server uses the Python standard library. For Markdown rendering, install
 the optional dependency into the existing environment:

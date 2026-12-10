@@ -147,6 +147,9 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        "VERL_WANDB_MAX_ATTEMPTS",
+        "VERL_WANDB_RETRY_DELAY",
+        "VERL_WANDB_RETRY_MAX_DELAY",
     ):
         val = os.environ.get(key)
         if val is not None:

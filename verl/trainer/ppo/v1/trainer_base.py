@@ -555,12 +555,7 @@ class PPOTrainer(ABC):
                     flush=True,
                 )
                 metrics.update(gpu_util_metrics)
-            dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
-            self.logger.log(data=metrics, step=self.global_steps)
-            if dapo_filtered_reward_counts:
-                self.dapo_filtered_reward_logger.log(
-                    self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
-                )
+            self._log_step_metrics(metrics)
             progress_bar.update(1)
             self.global_steps += 1
             SkipManager.set_step(self.global_steps)
@@ -578,6 +573,14 @@ class PPOTrainer(ABC):
         self._shutdown_dump_executor()
         if gpu_util_monitor is not None:
             gpu_util_monitor.shutdown()
+
+    def _log_step_metrics(self, metrics: dict, step: int | None = None):
+        """Use the initialized tracking backends, including W&B retry/fallback."""
+        step = self.global_steps if step is None else step
+        filtered_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
+        self.logger.log(data=metrics, step=step)
+        if filtered_counts:
+            self.dapo_filtered_reward_logger.log(self.logger.logger, filtered_counts, step)
 
     def step(self, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         train_batch_size = self.config.data.train_batch_size
