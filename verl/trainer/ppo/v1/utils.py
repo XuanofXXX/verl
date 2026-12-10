@@ -19,6 +19,7 @@ import torch
 
 from verl.protocol import DataProto
 from verl.trainer.ppo import core_algos
+from verl.trainer.ppo.logprob_decomposition import aggregate_logprob_decomposition_metrics
 from verl.trainer.ppo.ray_trainer import compute_advantage
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
 
@@ -126,6 +127,7 @@ class MetricsAggregator:
         if self.step_count == 0:
             return {}
         aggregated = {name: self._aggregate_single_metric(name, values) for name, values in self.metric_values.items()}
+        aggregated.update(aggregate_logprob_decomposition_metrics(self.metric_values))
         for name, counter in self.dict_metrics.items():
             if counter:
                 aggregated[name] = dict(counter)

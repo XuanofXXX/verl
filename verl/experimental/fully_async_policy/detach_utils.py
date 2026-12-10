@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from verl import DataProto
+from verl.trainer.ppo.logprob_decomposition import aggregate_logprob_decomposition_metrics
 from verl.trainer.ppo.ray_trainer import compute_response_mask
 
 
@@ -329,6 +330,7 @@ class MetricsAggregator:
         # Aggregate all metrics
         for metric_name, values in self.metric_values.items():
             aggregated[metric_name] = self._aggregate_single_metric(metric_name, values)
+        aggregated.update(aggregate_logprob_decomposition_metrics(self.metric_values))
 
         # Aggregate special metrics
         aggregated = self._special_metrics_aggergate(aggregated, rollout_resource_utilization)

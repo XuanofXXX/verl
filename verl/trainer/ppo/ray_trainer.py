@@ -41,6 +41,7 @@ from verl.trainer.config import AlgoConfig
 from verl.trainer.distillation.losses import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.core_algos import AdvantageEstimator, agg_loss
+from verl.trainer.ppo.logprob_decomposition import logprob_decomposition_enabled
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
     compute_throughout_metrics,
@@ -1289,6 +1290,7 @@ class RayPPOTrainer:
         return ref_log_prob
 
     def _compute_old_log_prob(self, batch: DataProto):
+        logprob_decomposition_enabled(self.config)
         # TODO: remove step 1, 2, 4 after we make the whole training tensordict and padding free
         # step 1: convert dataproto to tensordict.
         batch_td = batch.to_tensordict()
@@ -1348,6 +1350,7 @@ class RayPPOTrainer:
         return old_log_prob, old_log_prob_mfu, numeric_drift_metrics
 
     def _update_actor(self, batch: DataProto) -> DataProto:
+        decomposition_enabled = logprob_decomposition_enabled(self.config, self.global_steps)
         rollout_config = self.config.actor_rollout_ref.rollout
         batch.meta_info["multi_turn"] = rollout_config.multi_turn.enable
         # TODO: Make "temperature" single source of truth from generation.
@@ -1389,6 +1392,22 @@ class RayPPOTrainer:
             dataloader_kwargs={"shuffle": shuffle},
             compute_loss=True,
         )
+        if decomposition_enabled:
+            # DataProto observes every row. Keep row metadata attached across DP dispatch,
+            # mini-batch shuffling and epochs so a comes from that update's training forward.
+            rows = torch.ones(len(batch), dtype=torch.bool, device=batch_td.device)
+            batch_td["r3_real"] = rows
+            batch_td["r3_sampled"] = rows.clone()
+            tu.assign_non_tensor(batch_td, r3_preupdate=True)
+            anchor = batch.meta_info.get("old_policy_version")
+            if anchor is not None:
+                bounds = zip(
+                    batch.non_tensor_batch["min_global_steps"], batch.non_tensor_batch["max_global_steps"], strict=True
+                )
+                batch_td["r3_versions"] = torch.tensor(
+                    [[-1 if v is None else v for v in pair] for pair in bounds], device=rows.device
+                )
+                tu.assign_non_tensor(batch_td, r3_anchor_version=anchor)
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
         # Routing drift and per-layer groups stay unprefixed to match the numeric component
@@ -1396,7 +1415,7 @@ class RayPPOTrainer:
         actor_output = rename_dict(
             actor_output,
             "actor/",
-            skip_prefix=ROUTER_METRIC_PREFIXES,
+            skip_prefix=(*ROUTER_METRIC_PREFIXES, "r3_logprob/"),
         )
         # modify key name
         actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
@@ -1618,6 +1637,7 @@ class RayPPOTrainer:
                     #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
+                    logprob_decomposition_enabled(self.config)
                     actor_config = self.config.actor_rollout_ref.actor
                     rspo_enabled = actor_config.strategy == "megatron" and actor_config.megatron.router_replay.get(
                         "rspo_enabled", False

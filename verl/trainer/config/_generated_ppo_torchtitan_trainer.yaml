@@ -922,6 +922,7 @@ trainer:
   use_v1: true
   v1:
     trainer_mode: sync
+    logprob_decomposition_sample_fraction: 0.125
     sync: {}
     colocate_async:
       num_warmup_batches: 1

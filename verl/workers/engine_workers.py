@@ -15,6 +15,7 @@ import asyncio
 import functools
 import logging
 import os
+import socket
 from contextlib import nullcontext
 from copy import deepcopy
 from functools import partial
@@ -32,6 +33,11 @@ from verl.checkpoint_engine import CheckpointEngineRegistry
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
+from verl.trainer.ppo.logprob_decomposition import (
+    aggregate_logprob_decomposition_metrics,
+    preupdate_logprob_metrics,
+    response_log_probs_cpu,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_device_name, get_torch_device, set_expandable_segments
@@ -314,6 +320,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     update_lr_scheduler=batch_idx == total_num_iterations - 1,
                     disable_auto_offload=True,
                 )
+                if tu.get_non_tensor_data(mini_batch_td, "r3_preupdate", False):
+                    # c and d are fixed across PPO epochs; count each row once.
+                    tu.assign_non_tensor(mini_batch_td, r3_record_system=batch_idx < total_num_iterations // epochs)
                 # Name the mini-batch in the trace so each iteration of this otherwise identical
                 # loop is distinguishable when the whole step is recorded (continuous mode).
                 with torch.profiler.record_function(f"mini_batch{batch_idx}"):
@@ -328,7 +337,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
             if self.engine.is_mp_src_rank_with_outputs():
                 actor_output = [tu.get(output, "metrics") for output in output_lst]
                 metrics = {}
+                r3_values = {}
                 for output in actor_output:
+                    for key in [key for key in output if key.startswith(("r3_logprob/", "token_flip/"))]:
+                        values = output.pop(key)
+                        r3_values.setdefault(key, []).extend(values if isinstance(values, list) else [values])
                     for key, val in output.items():
                         # flattn dp and micro batch
                         if isinstance(val, list):
@@ -339,10 +352,104 @@ class TrainingWorker(Worker, DistProfilerExtension):
                             )
                     append_to_dict(metrics, output)
 
+                metrics.update(aggregate_logprob_decomposition_metrics(r3_values))
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
             else:
                 output = None
         return output
+
+    def _infer_diagnostic_replay(self, data):
+        """Score all rows on rollout routes without passing any training-only correction into inference."""
+        if "routed_experts" not in data:
+            raise ValueError("R3 diagnostics require captured rollout routed_experts")
+        probe = data.exclude(
+            "r25_old_experts",
+            "old_native_experts",
+            "old_router_probs",
+            "old_log_probs",
+            "r3_old_replay_log_probs",
+            "rollout_is_weights",
+            "advantages",
+            "sc_topk_ids",
+            "sc_topk_logprobs",
+        )
+        tu.assign_non_tensor(
+            probe,
+            enable_routing_replay=True,
+            observe_routing_drift=False,
+            logprob_decomposition_route="replay",
+            compute_loss=False,
+            calculate_entropy=False,
+            calculate_sum_pi_squared=False,
+            distillation_use_topk=False,
+            r3_preupdate=False,
+        )
+        # Extra evaluation must not advance the RNG used by a subsequent training microbatch.
+        if self.device_name == "cpu":
+            rng = torch.random.fork_rng(devices=[])
+        else:
+            from megatron.core.tensor_parallel.random import _fork_rng
+
+            rng = _fork_rng()
+        with rng:
+            output = self._infer_batch(probe, r3_response_only=True)
+        return output["log_probs"] if output is not None else None
+
+    def _infer_sampled_native(self, data):
+        """Score the native-minus-replay diagnostic on sampled R3 trajectories at the current weights."""
+        indices = data["r3_sampled"].nonzero().flatten().tolist()
+        count = len(indices)
+        if self.engine.get_data_parallel_size() > 1:
+            target = torch.tensor(count, device=self.device_name)
+            torch.distributed.all_reduce(
+                target, op=torch.distributed.ReduceOp.MAX, group=self.engine.get_data_parallel_group()
+            )
+            count = int(target.item())
+        if not count:
+            return None
+
+        # All ranks must enter the same pipeline schedule, including DP shards with no observations.
+        real_count = len(indices)
+        multiple = 1 if self.engine_config.use_dynamic_bsz else self.engine_config.infer_micro_batch_size_per_gpu
+        if (self.engine_config.virtual_pipeline_model_parallel_size or 1) > 1:
+            multiple *= self.engine.tf_config.microbatch_group_size_per_vp_stage
+        count = ((count + multiple - 1) // multiple) * multiple
+        if len(indices) < count:
+            lengths = data["input_ids"].offsets().diff()
+            filler = min(indices, key=lambda i: int(lengths[i])) if indices else int(lengths.argmin())
+            indices += [filler] * (count - len(indices))
+        excluded = ["old_native_experts", "old_router_probs", "old_log_probs", "rollout_log_probs", "advantages"]
+        if not self.engine.enable_routing_reweight:
+            excluded.append("routed_experts")
+        label = tu.get_non_tensor_data(data, "r3_balance_label", None)
+        if label and self.engine.is_mp_src_rank_with_outputs():
+            lengths = data["input_ids"].offsets().diff().tolist()
+            selected = [lengths[i] for i in indices[:real_count]]
+            padding = [lengths[i] for i in indices[real_count:]]
+            print(
+                f"[r3_balance] {label} host={socket.gethostname()} dp={self.engine.get_data_parallel_rank()} "
+                f"train_rows={len(lengths)} train_tokens={sum(lengths)} sampled_lengths={selected} "
+                f"tokens={sum(selected)} sum_len_sq={sum(n * n for n in selected)} "
+                f"pad_rows={len(padding)} pad_tokens={sum(padding)}",
+                flush=True,
+            )
+        native = tu.index_select_tensor_dict(data.exclude(*excluded), indices)
+        tu.assign_non_tensor(
+            native,
+            enable_routing_replay=False,
+            observe_routing_drift=False,
+            logprob_decomposition_route="native",
+            r3_preupdate=False,
+            calculate_entropy=False,
+            compute_loss=False,
+            distillation_use_topk=False,
+            calculate_sum_pi_squared=False,
+            disable_auto_offload=True,
+        )
+        output = self._infer_batch(native, r3_response_only=True)
+        if output is not None:
+            return output["log_probs"]
+        return None
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     @DistProfiler.annotate(color="red", role="train_batch")
@@ -353,6 +460,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
         global_token_num = tu.get(data, key="global_token_num")
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
+
+        observe = tu.get_non_tensor_data(data, "r3_preupdate", False)
+        native_training = observe and tu.get_non_tensor_data(data, "r3_native_training", False)
+        replay = self._infer_diagnostic_replay(data) if native_training else None
+        if native_training and "r25_old_experts" in data:
+            # Locked R2.5 only needs the rollout map for the probe. Avoid packing
+            # and copying both full maps to the accelerator during training.
+            data = data.exclude("routed_experts")
+        native = self._infer_sampled_native(data) if observe and not native_training else None
 
         # inject engineering parameters if not specified
         default_keys = dict(
@@ -384,8 +500,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
             lr = None
 
         if self.engine.is_mp_src_rank_with_outputs():
-            # we don't need model_output in training. Maybe we change out mind later
-            output.pop("model_output")
+            model_output = output.pop("model_output")
+            if observe:
+                if native_training and replay is None:
+                    raise RuntimeError("Missing diagnostic replay scores on the training output rank")
+                output["metrics"].update(
+                    preupdate_logprob_metrics(data, native, model_output["log_probs"], diagnostic_replay=replay)
+                )
             if lr is not None:
                 output["metrics"]["lr"] = lr
             final_output = self._postprocess_output(
@@ -402,6 +523,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     def infer_batch(self, data: TensorDict) -> TensorDict:
+        return self._infer_batch(data)
+
+    def _infer_batch(self, data: TensorDict, *, r3_response_only: bool = False) -> TensorDict:
         # add mfu calculator
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
@@ -434,6 +558,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         delta_time = timer.last
 
         if self.engine.is_mp_src_rank_with_outputs():
+            if r3_response_only:
+                # Local diagnostic consumer needs neither the placeholder loss nor gathered DP metrics.
+                scores = response_log_probs_cpu(output["model_output"]["log_probs"], data)
+                return tu.get_tensordict(tensor_dict={"log_probs": scores})
             final_output = self._postprocess_output(
                 output,
                 global_token_num=global_token_num,
@@ -737,7 +865,20 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True, observe_drift=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
+        diagnostic_route = tu.get_non_tensor_data(data, "logprob_decomposition_route", default=None)
+        if diagnostic_route is not None:
+            if diagnostic_route not in ("native", "replay"):
+                raise ValueError(f"Unknown logprob decomposition route: {diagnostic_route}")
+            tu.assign_non_tensor(
+                data,
+                enable_routing_replay=diagnostic_route == "replay",
+                observe_routing_drift=False,
+            )
         output = self.actor.infer_batch(data)
+        if tu.get_non_tensor_data(data, "r3_collect_old_replay", False):
+            anchor = self.actor._infer_diagnostic_replay(data)
+            if output is not None:
+                output["r3_old_replay_log_probs"] = anchor
 
         return output.cpu() if output is not None else None
 

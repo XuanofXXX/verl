@@ -248,6 +248,7 @@ trainer:
 
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
+    logprob_decomposition_sample_fraction: 0.125
 
     # Synchronous PPO trainer
     sync: {}

@@ -177,7 +177,10 @@ def _check_dcp_unsupported_features(engine_config, model_config, tf_config=None,
     if tf_config is not None:
         if getattr(tf_config, "fp8", None) not in (None, False):
             raise NotImplementedError("Dynamic CP does not support FP8 training")
-        if engine_config.router_replay.mode != "disabled" and getattr(tf_config, "moe_router_fusion", False):
+        needs_replay = engine_config.router_replay.mode != "disabled" or getattr(
+            engine_config.router_replay, "logprob_decomposition_interval", 0
+        )
+        if needs_replay and getattr(tf_config, "moe_router_fusion", False):
             raise NotImplementedError("Dynamic CP router replay requires moe_router_fusion=False")
 
     if batch is not None:
@@ -262,6 +265,9 @@ class MegatronEngine(BaseEngine):
 
         # Router replay configuration for MoE models
         self.enable_routing_replay = self.engine_config.router_replay.mode != "disabled"
+        self.enable_diagnostic_replay = (
+            not self.enable_routing_replay and self.engine_config.router_replay.logprob_decomposition_interval > 0
+        )
         self.enable_regret_is = self.engine_config.router_replay.regret_is_enabled
         self.enable_rspo = self.engine_config.router_replay.rspo_enabled
         self.routing_reweight = self.engine_config.router_replay.routing_reweight
@@ -316,7 +322,7 @@ class MegatronEngine(BaseEngine):
         ) and torch.distributed.is_initialized():
             self._warm_up_regret_transport()
         logger.info(f"enable_routing_replay in MegatronEngine: {self.enable_routing_replay}")
-        if self.enable_routing_replay or self.enable_routing_observation:
+        if self.enable_routing_replay or self.enable_routing_observation or self.enable_diagnostic_replay:
             apply_router_replay_patch()
             self.mini_layer_topk_idx_list = []
             self.mini_layer_topk_prob_list = []
@@ -461,7 +467,7 @@ class MegatronEngine(BaseEngine):
             csa_compress_ratios = getattr(provider, "csa_compress_ratios", None)
             if csa_compress_ratios is not None:
                 provider_overrides["csa_compress_ratios"] = csa_compress_ratios[: provider.num_layers]
-        if self.enable_routing_replay or self.enable_routing_observation:
+        if self.enable_routing_replay or self.enable_routing_observation or self.enable_diagnostic_replay:
             if hasattr(provider, "moe_enable_routing_replay"):
                 provider_overrides["moe_enable_routing_replay"] = True
             else:
@@ -574,6 +580,10 @@ class MegatronEngine(BaseEngine):
         )
         if self._rollout_layer_indices is not None:
             logger.info("Selective R3 global Megatron rollout positions: %s", sorted(self._rollout_layer_indices))
+        if self.enable_diagnostic_replay and not self.enable_routing_observation:
+            # Installing replay controllers must not replace the baseline top-k kernel during training.
+            for _, router in iter_model_routers(module):
+                router.native_when_idle = True
         has_moe = not self.routing_reweight.active or (
             bool(getattr(self.tf_config, "num_moe_experts", None))
             and any(is_moe_layer(self.tf_config, i) for i in range(self.tf_config.num_layers))
@@ -1171,7 +1181,7 @@ class MegatronEngine(BaseEngine):
             postprocess_micro_batch_func=postprocess_micro_batch_func,
         )
         hidden_collector = getattr(self, "_hidden_state_metrics_collector", None)
-        if hidden_collector is not None:
+        if hidden_collector is not None and not diagnostic_pass:
             # The scheduler invokes this wrapper only for original forwards.
             # Backward checkpoint recomputation runs with recording disabled.
             forward_step = hidden_collector.wrap_forward_step(forward_step)
@@ -1214,6 +1224,7 @@ class MegatronEngine(BaseEngine):
             (self.enable_rspo or self.enable_pinew_piold_drift or self.enable_routing_reweight)
             and forward_only
             and loss_function is None
+            and not diagnostic_pass
         )
         if enable_routing_replay:
             # Set to REPLAY mode: for R3 mode or actor update phase in R2 mode
@@ -1865,7 +1876,9 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         if pad_to_length_bucket is not None and distillation_use_topk:
             raise RuntimeError("pad_to_length is not supported with top-K distillation")
-        if pad_to_length_bucket is not None and self.enable_routing_replay:
+        if pad_to_length_bucket is not None and (
+            self.enable_routing_replay or tu.get_non_tensor_data(batch, "logprob_decomposition_route", None) == "replay"
+        ):
             raise RuntimeError("pad_to_length is not supported with router replay")
 
         if "sc_topk_ids" in batch and use_fused_kernels:
@@ -1904,7 +1917,12 @@ class MegatronEngineWithLMHead(MegatronEngine):
         ):
             set_model_router_replay_action(unwrapped_model, RouterReplayAction.REPLAY_FORWARD)
 
-        if (self.enable_routing_replay or self.enable_routing_observation) and (
+        has_route_controller = (
+            self.enable_routing_replay
+            or self.enable_routing_observation
+            or getattr(self, "enable_diagnostic_replay", False)
+        )
+        if has_route_controller and (
             RouterReplayHelper.is_replay_forward_action(self.tf_config, vp_rank, model=unwrapped_model)
             or RouterReplayHelper.is_observe_action(self.tf_config, vp_rank, model=unwrapped_model)
         ):
@@ -2248,6 +2266,9 @@ class MegatronEngineWithLMHead(MegatronEngine):
         if forward_only or not self.engine_config.dynamic_context_parallel:
             # Detach before this reaches Megatron's forward_data_store; see detach_tree.
             output["model_output"] = detach_tree(model_output)
+        elif tu.get_non_tensor_data(data, "r3_preupdate", False):
+            # DCP otherwise discards training outputs. Gather only the observed-token scores.
+            output["model_output"] = detach_tree({"log_probs": model_output["log_probs"]})
         if self.engine_config.dynamic_context_parallel:
             output[DCP_SAMPLE_IDS] = tu.get_non_tensor_data(data, key=DCP_SAMPLE_IDS, default=None)
             output[DCP_GROUP_LEADER] = tu.get_non_tensor_data(data, key=DCP_GROUP_LEADER, default=False)

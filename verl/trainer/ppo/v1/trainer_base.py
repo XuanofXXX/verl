@@ -51,6 +51,12 @@ from verl.trainer.distillation import is_distillation_enabled
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
+from verl.trainer.ppo.logprob_decomposition import (
+    balance_sampled_rows,
+    logprob_decomposition_enabled,
+    sample_decomposition_sessions,
+    token_flip_config,
+)
 from verl.trainer.ppo.metric_utils import (
     RolloutMoELoadBalanceMetricsAccumulator,
     compute_data_metrics,
@@ -1732,6 +1738,7 @@ class PPOTrainer(ABC):
 
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Compute the old log prob of the batch."""
+        observe = logprob_decomposition_enabled(self.config, getattr(self, "global_steps", None), v1=True)
         # Operating Mode Selection:
         # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
         # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
@@ -1799,8 +1806,12 @@ class PPOTrainer(ABC):
         )
         try:
             old_batch = batch
-            if margin_mode:
+            probe_old = observe and replay_cfg.get("mode") in ("disabled", "R2.5")
+            if margin_mode or probe_old:
                 old_batch = copy(batch)
+                if probe_old:
+                    # Score the strict rollout route while the async anchor weights are resident.
+                    old_batch.extra_info = {**batch.extra_info, "r3_collect_old_replay": True}
                 if batch.fields is not None:
                     old_batch.fields = list(dict.fromkeys([*batch.fields, "routed_experts"]))
             output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(old_batch)
@@ -2046,19 +2057,25 @@ class PPOTrainer(ABC):
         actor_batch = batch
         actor = self.config.actor_rollout_ref.actor
         replay_cfg = actor.megatron.router_replay if actor.strategy == "megatron" else {}
+        observe = logprob_decomposition_enabled(self.config, self.global_steps, v1=True)
         margin_mode = replay_cfg.get("mode") == "R2.5"
-        if margin_mode:
+        if margin_mode or observe:
+            # Only change the Actor dispatch view. TQ fields follow their keys.
             actor_batch = copy(batch)
             actor_batch.extra_info = dict(batch.extra_info)
+        if margin_mode:
             locked = replay_cfg.get("lock_old", False)
             field = "r25_old_experts" if locked else "routed_experts"
             if batch.fields is not None:
                 actor_batch.fields = list(dict.fromkeys([*batch.fields, field]))
-            if locked:
+            if locked and not observe:
                 actor_batch.extra_info["tq_exclude_fields"] = [
                     *batch.extra_info.get("tq_exclude_fields", ()),
                     "routed_experts",
                 ]
+        if observe:
+            self._prepare_logprob_decomposition(actor_batch)
+
         target = getattr(self, "actor_nsys_target", None)
         if target is not None and target == (self.global_steps, self.local_trigger_step):
             # Keep the one-shot capture label off metadata reused outside this Actor dispatch.
@@ -2071,13 +2088,90 @@ class PPOTrainer(ABC):
         output = rename_dict(
             output["metrics"],
             "actor/",
-            skip_prefix=ROUTER_METRIC_PREFIXES,
+            skip_prefix=(*ROUTER_METRIC_PREFIXES, "r3_logprob/", "token_flip/"),
         )
         output["perf/mfu/actor"] = output.pop("actor/mfu")
         actor_metrics = reduce_metrics(output)
         metrics.update(actor_metrics)
 
         return batch
+
+    def _prepare_logprob_decomposition(self, batch: KVBatchMeta):
+        fraction = self.config.trainer.v1.logprob_decomposition_sample_fraction
+        seed = self.config.actor_rollout_ref.actor.data_loader_seed + self.global_steps * self.parameter_sync_step
+        sampled = sample_decomposition_sessions(batch.keys, batch.tags, fraction, seed + self.local_trigger_step)
+        # Row fields follow DP dispatch, training shuffle and dynamic microbatch packing.
+        versions = [
+            [tag.get(name) if tag.get(name) is not None else -1 for name in ("min_global_steps", "max_global_steps")]
+            for tag in batch.tags
+        ]
+        fields = tu.get_tensordict(
+            {
+                "r3_sampled": torch.tensor(sampled),
+                "r3_real": torch.tensor([not tag.get("is_padding", False) for tag in batch.tags]),
+                "r3_versions": torch.tensor(versions),
+            }
+        )
+        tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=fields)
+        if batch.fields is not None:
+            batch.fields = list(dict.fromkeys([*batch.fields, "rollout_log_probs", *fields.keys()]))
+        batch.extra_info["r3_preupdate"] = True
+        if self.trainer_mode != "sync":
+            batch.extra_info["r3_anchor_version"] = self.global_steps - 1
+
+        if self.config.actor_rollout_ref.actor.megatron.router_replay.mode in ("disabled", "R2.5"):
+            if batch.fields is not None:
+                batch.fields.extend(["r3_old_replay_log_probs", "routed_experts"])
+                batch.fields = list(dict.fromkeys(batch.fields))
+            batch.extra_info["r3_native_training"] = True
+            flip = token_flip_config(self.config)
+            if flip is not None:
+                batch.extra_info["token_flip_config"] = flip
+            # Reuse the actual training path as a and u. Keep its DP dispatch and shuffle intact.
+            return
+
+        # Changing DP ownership across multiple optimizer batches would change
+        # which examples see each weight version, especially with local shuffle.
+        if len(batch.keys) != batch.extra_info["mini_batch_size"]:
+            logger.warning("Skipping R3 redistribution across multiple optimizer batches")
+            return
+        mapping = self.actor_rollout_wg._dispatch_info["actor"]  # populated by _balance_batch
+        lengths = [tag["seq_len"] for tag in batch.tags]
+        shards = balance_sampled_rows(lengths, sampled, mapping, self.config.trainer.n_gpus_per_node)
+        label = f"step={self.global_steps} local={self.local_trigger_step}"
+        for dp, shard in enumerate(shards):
+            previous = range(dp * len(shard), (dp + 1) * len(shard))
+            before = [lengths[i] for i in previous if sampled[i]]
+            after = [lengths[i] for i in shard if sampled[i]]
+            logger.info(
+                "[r3_balance] %s dp=%d sampled_rows=%d->%d tokens=%d->%d sum_len_sq=%d->%d train_tokens=%d",
+                label,
+                dp,
+                len(before),
+                len(after),
+                sum(before),
+                sum(after),
+                sum(n * n for n in before),
+                sum(n * n for n in after),
+                sum(lengths[i] for i in shard),
+            )
+        # Worker ranks are allocated in node-sized blocks in the HOPE launcher.
+        # Worker logs also include the actual hostname for cross-checking.
+        per_node = self.config.trainer.n_gpus_per_node
+        for start in range(0, len(mapping), per_node):
+            dps = sorted(set(mapping[start : start + per_node]))
+            rows = [i for dp in dps for i in shards[dp] if sampled[i]]
+            logger.info(
+                "[r3_balance] %s node_slot=%d dps=%s sampled_rows=%d tokens=%d sum_len_sq=%d",
+                label,
+                start // per_node,
+                dps,
+                len(rows),
+                sum(lengths[i] for i in rows),
+                sum(lengths[i] ** 2 for i in rows),
+            )
+        batch.extra_info["r3_balance_label"] = label
+        batch.reorder([i for shard in shards for i in shard])
 
     def _compute_metrics(self, batch: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
         # 1. collect necessary fields from TransferQueue for computing metrics
