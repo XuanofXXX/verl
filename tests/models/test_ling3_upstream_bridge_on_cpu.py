@@ -902,16 +902,29 @@ def test_kda_conv_mapping_preserves_semantic_sections_under_tp() -> None:
         assert torch.equal(exported[name], source[name])
 
 
-def test_v1_native_ling_disables_gpt_fused_forward():
+def test_v1_native_ling_enables_hybrid_fused_forward():
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    from verl.models.mcore import model_forward_fused as mff
     from verl.workers.engine.megatron.transformer_impl import MegatronEngine
 
+    model = object.__new__(HybridModel)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(mtp_num_layers=0, use_mup=False)
+    model.post_process = True
+    model.output_layer = nn.Linear(128, 128, bias=False)
     engine = SimpleNamespace(
-        engine_config=SimpleNamespace(use_fused_kernels=True),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="bailing_hybrid")),
+        engine_config=SimpleNamespace(use_fused_kernels=True, use_remove_padding=True),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="bailing_hybrid"), mtp=SimpleNamespace(enable=False)
+        ),
         provider=SimpleNamespace(is_hybrid_model=True),
+        is_value_model=False,
+        module=[model],
     )
     MegatronEngine._maybe_enable_fused_kernels(engine)
-    assert engine.engine_config.use_fused_kernels is False
+    assert engine.engine_config.use_fused_kernels is True
+    assert model.forward.__func__ is mff._fused_HybridModel_forward
 
 
 @requires_ling_mcore

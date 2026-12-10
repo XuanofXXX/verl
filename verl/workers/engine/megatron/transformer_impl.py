@@ -104,6 +104,39 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+@torch.no_grad()
+def _router_shift_metrics(signals, mask):
+    """Export all response-masked summaries in one transfer per microbatch."""
+    if not mask.numel():
+        return {}
+    count = mask.sum()
+    rows = []
+    for delta, gamma in signals.values():
+        rows.append(
+            torch.stack(
+                (
+                    delta.masked_fill(~mask, 0).sum(),
+                    delta.masked_fill(~mask, -torch.inf).amax(),
+                    gamma.masked_fill(~mask, 0).sum(),
+                    gamma.masked_fill(~mask, torch.inf).amin(),
+                )
+            )
+        )
+    count, *values = torch.cat((count.reshape(1), torch.stack(rows).flatten())).cpu().tolist()
+    if not count:
+        return {}
+    metrics = {}
+    for i, name in enumerate(signals):
+        delta_sum, delta_max, gamma_sum, gamma_min = values[4 * i : 4 * i + 4]
+        prefix = f"stability/router_drift_{name}"
+        metrics[f"{prefix}/delta_mean"] = Metric(value=delta_sum / count, aggregation=AggregationType.MEAN)
+        metrics[f"{prefix}/gamma_mean"] = Metric(value=gamma_sum / count, aggregation=AggregationType.MEAN)
+        # Preserve max/min across microbatches in the trainer's metric reducer.
+        metrics[f"{prefix}/delta_max"] = [delta_max]
+        metrics[f"{prefix}/gamma_min"] = [gamma_min]
+    return metrics
+
+
 def _resolve_fused_temperature(temperature: float | torch.Tensor) -> float:
     """Return the scalar temperature required by fused linear cross entropy."""
     values = torch.as_tensor(temperature).detach().flatten()
@@ -521,6 +554,15 @@ class MegatronEngine(BaseEngine):
             peft_config=self.model_config.get("lora", None),
         )
         self.tf_config = updated_tf_config
+        if (
+            os.getenv("VERL_DEEPEP_FUSED_MULTIHOT") == "1"
+            and not self.engine_config.forward_only
+            and not self.is_value_model
+        ):
+            from verl.utils.megatron.deepep_multihot import enable_fused_multihot
+
+            count = enable_fused_multihot(module)
+            print(f"[deepep_multihot] rank={torch.distributed.get_rank()} fused_managers={count}", flush=True)
         has_moe = not self.routing_reweight.active or (
             bool(getattr(self.tf_config, "num_moe_experts", None))
             and any(is_moe_layer(self.tf_config, i) for i in range(self.tf_config.num_layers))
@@ -567,15 +609,6 @@ class MegatronEngine(BaseEngine):
 
     def _maybe_enable_fused_kernels(self):
         if not self.engine_config.use_fused_kernels:
-            return
-
-        if self.model_config.hf_config.model_type == "bailing_hybrid" and getattr(
-            self.provider, "is_hybrid_model", False
-        ):
-            logger.warning_once(
-                "Ling3 uses the native HybridModel forward; disabling GPTModel-only fused kernels."
-            )
-            self.engine_config.use_fused_kernels = False
             return
 
         if not self.engine_config.use_remove_padding or self.is_value_model or self.model_config.mtp.enable:
@@ -1033,6 +1066,9 @@ class MegatronEngine(BaseEngine):
                 num_batches_divided_by=num_batches_divided_by,
                 same_micro_num_in_dp=True,
                 min_num_micro_batch=None,
+                # Fixed-size chunking has special multimodal fallback handling.
+                # Keep that path unchanged; defer dynamic selections only.
+                lazy=self.engine_config.use_dynamic_bsz,
             )
 
         if num_batches_divided_by is not None:
@@ -1987,8 +2023,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
             or self.enable_routing_reweight
         )
         token_dropout_drop_ratio: float | None = None
-        policy_drift_stats: dict[str, float] | None = None
-        routing_reweight_metrics = {}
+        shift_signals = {}
         if routing_signal_enabled and loss_function is not None and mpu.is_pipeline_last_stage(ignore_virtual=True):
             token_regret = self._pop_pipeline_token_regret()
             if token_regret is None:
@@ -2004,12 +2039,20 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     f"input_ids={input_ids.values().numel() if input_ids.is_nested else 'not nested'}"
                 )
             full_regret = torch.nested.nested_tensor_from_jagged(token_regret, offsets=input_ids.offsets())
-            response_regret = response_from_nested(full_regret, data["loss_mask"])
+            response_mask = data["response_mask"]
+            if not response_mask.is_nested:
+                # DataProto keeps responses right-padded. Attention includes tool observations,
+                # which occupy token positions even though the policy loss masks them out.
+                response_attention = data["attention_mask"][:, data["prompts"].shape[1] :].bool()
+                lengths = response_attention.sum(dim=1)
+                offsets = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)])
+                response_mask = torch.nested.nested_tensor_from_jagged(response_mask[response_attention], offsets)
+            response_regret = response_from_nested(full_regret, response_mask)
             if self.enable_routing_reweight:
                 cached = data.get("routing_system_delta")
                 if cached is None or not cached.is_nested or not torch.equal(cached.offsets(), input_ids.offsets()):
                     raise RuntimeError("Missing or misaligned frozen routing_system_delta from old-logprob pass")
-                system = response_from_nested(cached, data["loss_mask"])
+                system = response_from_nested(cached, response_mask)
                 policy_values = response_regret.values().float() / self._get_num_moe_layers()
                 total, raw, weight = compute_routing_reweight(system.values(), policy_values, self.routing_reweight)
                 offsets = response_regret.offsets()
@@ -2019,7 +2062,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     ("routing_shift_severity", total),
                 ):
                     model_output[key] = torch.nested.nested_tensor_from_jagged(value, offsets=offsets)
-                mask = data["response_mask"].values().bool()
+                mask = response_mask.values().bool()
                 if mask.shape != total.shape:
                     raise RuntimeError("Routing weights must match response-token mask shape")
                 for name, delta, gamma in (
@@ -2027,19 +2070,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     ("policy", policy_values, torch.exp(-self.routing_reweight.policy_beta * policy_values)),
                     ("combined", total, raw),
                 ):
-                    if not bool(mask.any()):
-                        continue
-                    delta = delta[mask].detach()
-                    gamma = torch.nan_to_num(gamma[mask], nan=1.0, posinf=1.0, neginf=0.0).detach()
-                    prefix = f"stability/router_drift_{name}"
-                    routing_reweight_metrics[f"{prefix}/delta_mean"] = Metric(
-                        value=float(delta.mean()), aggregation=AggregationType.MEAN
-                    )
-                    routing_reweight_metrics[f"{prefix}/delta_max"] = [float(delta.max())]
-                    routing_reweight_metrics[f"{prefix}/gamma_mean"] = Metric(
-                        value=float(gamma.mean()), aggregation=AggregationType.MEAN
-                    )
-                    routing_reweight_metrics[f"{prefix}/gamma_min"] = [float(gamma.min())]
+                    shift_signals[name] = (delta, torch.nan_to_num(gamma, nan=1.0, posinf=1.0, neginf=0.0))
             if self.enable_pinew_piold_drift:
                 # Logging-only router drift between π_new (this update forward)
                 # and π_old (the frozen compute_log_prob pass) on the old
@@ -2049,18 +2080,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 num_moe_layers = self._get_num_moe_layers()
                 flat_regret = response_regret.values() if response_regret.is_nested else response_regret
                 delta = (flat_regret.float() / num_moe_layers).detach()
-                mask = data["response_mask"].values().bool()
+                mask = response_mask.values().bool()
                 if mask.shape != delta.shape:
                     raise RuntimeError("Policy router drift must match response-token mask shape")
-                delta = delta[mask]
-                if delta.numel():
-                    gamma = torch.exp(-delta)
-                    policy_drift_stats = {
-                        "delta_mean": float(delta.mean()),
-                        "delta_max": float(delta.max()),
-                        "gamma_mean": float(gamma.mean()),
-                        "gamma_min": float(gamma.min()),
-                    }
+                shift_signals["policy"] = (delta, torch.exp(-delta))
             if self.enable_rspo or self.enable_token_dropout or self.enable_regret_is:
                 if self.enable_rspo:
                     num_moe_layers = self._get_num_moe_layers()
@@ -2114,7 +2137,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
             # scale loss by num_micro_batch because megatron will scale loss
             # by n_micro_batch inside pp schedule
-            metrics.update(routing_reweight_metrics)
+            if shift_signals:
+                metrics.update(_router_shift_metrics(shift_signals, mask))
             scaled_loss = loss * data["num_micro_batch"]
             if token_dropout_drop_ratio is not None:
                 metrics["actor/token_dropout/drop_ratio"] = Metric(
@@ -2123,18 +2147,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 metrics["actor/token_dropout/mean_layer_mismatch_ratio"] = Metric(
                     value=token_dropout_mean_layer_mismatch_ratio, aggregation=AggregationType.MEAN
                 )
-            if policy_drift_stats is not None:
-                # delta_max / gamma_min are plain single-element lists so the
-                # trainer's reduce_metrics keeps max/min semantics across
-                # micro/minibatches instead of averaging them.
-                metrics["stability/router_drift_policy/delta_mean"] = Metric(
-                    value=policy_drift_stats["delta_mean"], aggregation=AggregationType.MEAN
-                )
-                metrics["stability/router_drift_policy/delta_max"] = [policy_drift_stats["delta_max"]]
-                metrics["stability/router_drift_policy/gamma_mean"] = Metric(
-                    value=policy_drift_stats["gamma_mean"], aggregation=AggregationType.MEAN
-                )
-                metrics["stability/router_drift_policy/gamma_min"] = [policy_drift_stats["gamma_min"]]
         else:
             assert forward_only, "forward_only must be True when loss_function is None"
             loss = torch.tensor(1.0, device=device)

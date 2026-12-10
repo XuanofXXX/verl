@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import json
 import logging
 import os
@@ -1033,6 +1034,31 @@ class MegatronCheckpointManager(BaseCheckpointManager):
                 default=lambda o: o.to_dict() if hasattr(o, "to_dict") else o,
             )
 
+    def _release_cuda_cache_for_save(self, global_step: int) -> None:
+        # Megatron finalizes each tree with a CUDA broadcast. NCCL may lazily
+        # allocate peer buffers outside PyTorch's allocator on that first save.
+        if not torch.cuda.is_initialized():
+            return
+
+        def log_memory(stage):
+            free, total = torch.cuda.mem_get_info()
+            logger.info(
+                "[checkpoint_memory] step=%s rank=%s stage=%s free_mib=%.1f total_mib=%.1f "
+                "allocated_mib=%.1f reserved_mib=%.1f",
+                global_step,
+                self.rank,
+                stage,
+                free / 2**20,
+                total / 2**20,
+                torch.cuda.memory_allocated() / 2**20,
+                torch.cuda.memory_reserved() / 2**20,
+            )
+
+        log_memory("before_cleanup")
+        gc.collect()
+        torch.cuda.empty_cache()
+        log_memory("after_cleanup")
+
     def _save_dist_checkpoint(self, dist_checkpoint_path: str, state_dict: dict):
         """Persist ``state_dict`` via Megatron dist_checkpointing.
 
@@ -1240,6 +1266,8 @@ class MegatronCheckpointManager(BaseCheckpointManager):
         # Preserve a stable schedule order (model → optimizer → extra) so the
         # async finalize callback (attached to the last request by
         # ``_dispatch_finalize``) only fires after all three writes complete.
+        if model_state_dict or optimizer_state_dict or extra_state_dict:
+            self._release_cuda_cache_for_save(global_step)
         async_requests = self._schedule_dist_checkpoint_saves(
             [
                 (get_model_dist_checkpoint_path(local_path), model_state_dict),

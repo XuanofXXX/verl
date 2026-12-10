@@ -177,6 +177,23 @@ def test_preprocess_bshd_engine_preserves_topk_dense_dim_on_gpu(monkeypatch):
     _check_topk_preprocess(monkeypatch, torch.device("cuda"))
 
 
+def test_gdn_thd_prebuild_uses_padded_host_offsets(monkeypatch):
+    util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=2, cp_size=8, cp_rank=3)
+    calls = []
+    route = object()
+
+    def build_route(offsets, size, rank, *, device):
+        calls.append((offsets.device.type, offsets.tolist(), size, rank, device))
+        return route
+
+    monkeypatch.setattr(util, "build_thd_cp_partition_route", build_route)
+    ids = _nested_tensor([torch.arange(45), torch.arange(33)])
+    _, params, _ = util.preprocess_thd_engine(ids, prebuild_cp_route=True)
+    assert params.cp_partition_route is route
+    util.preprocess_thd_engine(ids, need_roll=True)
+    assert calls == [("cpu", [0, 64, 128], 8, 3, ids.device)]
+
+
 def test_preprocess_thd_engine_pads_to_minimum_rows(monkeypatch):
     mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1)
     input_ids = _nested_tensor([torch.arange(100, dtype=torch.long)])

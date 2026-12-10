@@ -96,6 +96,7 @@ def prepare_micro_batches(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
+    lazy=False,
 ):
     """
     Prepare micro batches from data.
@@ -118,6 +119,7 @@ def prepare_micro_batches(
             min_num_micro_batch=min_num_micro_batch,
             use_dynamic_bsz_balance=use_dynamic_bsz_balance,
             force_group_size=force_group_size,
+            lazy=lazy,
         )
     else:
         total_data_size = len(data)
@@ -125,7 +127,13 @@ def prepare_micro_batches(
         assert total_data_size % (force_group_size * micro_batch_size_per_gpu) == 0, (
             "data size must be divisible by force_group_size * micro_batch_size_per_gpu"
         )
-        micro_batches = tu.chunk_tensordict(data, total_data_size // (micro_batch_size_per_gpu * force_group_size))
+        if lazy:
+            size = micro_batch_size_per_gpu * force_group_size
+            micro_batches = tu.LazyTensorDictBatches(
+                data, [list(range(start, start + size)) for start in range(0, total_data_size, size)]
+            )
+        else:
+            micro_batches = tu.chunk_tensordict(data, total_data_size // (micro_batch_size_per_gpu * force_group_size))
         batch_idx_list = None
     return micro_batches, batch_idx_list
 

@@ -810,6 +810,10 @@ def load_megatron_copy_params(optimizers):
             load_group_to_gpu(_opt.shard_fp32_from_float16_groups)
 
 
+# Adam moments, the precision-aware master parameter, and Muon momentum.
+_OFFLOADED_OPTIMIZER_STATE_KEYS = ("exp_avg", "exp_avg_sq", "master_param", "momentum_buffer")
+
+
 @torch.no_grad()
 def offload_megatron_optimizer(optimizers):
     def _iter_opts(opt):
@@ -833,16 +837,10 @@ def offload_megatron_optimizer(optimizers):
                             orig_param = hdo.inner_param_to_orig_param.get(param, param)
                             hdo.state[orig_param][k] = state[k] = v.to("cpu")
             else:
-                opt_state_dict_values = _opt.optimizer.state.values()
-                for v in opt_state_dict_values:
-                    if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
-                    if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
-                    # Offload additional optimizer state that is stored under
-                    # "master_param" when use_precision_aware_optimizer=True.
-                    if "master_param" in v:
-                        v["master_param"] = v["master_param"].to("cpu", non_blocking=True)
+                for state in _opt.optimizer.state.values():
+                    for key in _OFFLOADED_OPTIMIZER_STATE_KEYS:
+                        if key in state:
+                            state[key] = state[key].to("cpu", non_blocking=True)
 
         try:
             # Free TransformerEngine's dummy weight gradients cache
@@ -874,16 +872,10 @@ def load_megatron_optimizer(optimizers):
             if hasattr(_opt.optimizer, "_move_new_state_to_right_device"):
                 _opt.optimizer._move_new_state_to_right_device()
             else:
-                opt_state_dict_values = _opt.optimizer.state.values()
-                for v in opt_state_dict_values:
-                    if "exp_avg" in v:
-                        v["exp_avg"] = v["exp_avg"].to(get_device_id(), non_blocking=True)
-                    if "exp_avg_sq" in v:
-                        v["exp_avg_sq"] = v["exp_avg_sq"].to(get_device_id(), non_blocking=True)
-                    # Load additional optimizer state that is stored under
-                    # "master_param" when use_precision_aware_optimizer=True.
-                    if "master_param" in v:
-                        v["master_param"] = v["master_param"].to(get_device_id(), non_blocking=True)
+                for state in _opt.optimizer.state.values():
+                    for key in _OFFLOADED_OPTIMIZER_STATE_KEYS:
+                        if key in state:
+                            state[key] = state[key].to(get_device_id(), non_blocking=True)
         get_torch_device().empty_cache()
 
 
@@ -1433,7 +1425,7 @@ def restore_megatron_model_from_cpu(models, cpu_state):
                     # Restore parameter data
                     if "param_data" in buffer_state:
                         if buffer.param_data.storage().size() > 0:
-                            buffer.param_data.data.copy_(buffer_state["param_data"].to(buffer.param_data.device))
+                            buffer.param_data.data.copy_(buffer_state["param_data"])
                         else:
                             buffer.param_data.cpu_data.copy_(buffer_state["param_data"])
 
@@ -1443,4 +1435,4 @@ def restore_megatron_model_from_cpu(models, cpu_state):
             for name, param in model_chunk.named_parameters():
                 if name in model_state:
                     param_state = model_state[name]
-                    param.data.copy_(param_state["data"].to(param.device))
+                    param.data.copy_(param_state["data"])

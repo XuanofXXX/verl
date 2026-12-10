@@ -97,9 +97,11 @@ class LinearCrossEntropy(torch.autograd.Function):
             should_return_fp32_grad = ctx.should_return_fp32_grad
             temperature = ctx.temperature
 
+            # Reductions can supply expanded, zero-stride gradients. The Triton
+            # kernels require contiguous token-wise inputs.
             d_hidden, d_weight = kernels.efficient_entropy_backward(
-                dlogprobs,
-                dentropy,
+                dlogprobs.contiguous(),
+                dentropy.contiguous(),
                 hidden,
                 weight,
                 labels,

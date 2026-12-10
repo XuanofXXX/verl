@@ -292,6 +292,29 @@ class TestSaveCheckpointDispatch:
     def _save_path(self, step=0):
         return os.path.join(self.test_dir, f"global_step_{step}")
 
+    def test_releases_cuda_cache_once_before_first_distributed_write(self, monkeypatch, caplog):
+        mgr = _make_manager(save_contents=["model", "extra"], use_dist_checkpointing=True)
+        events = []
+        mib = 2**20
+        free = iter([512, 4096])
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free) * mib, 81920 * mib))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("release"))
+        with (
+            patch.object(mgr, "_save_transformer_config"),
+            patch(
+                "verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing",
+                side_effect=lambda **kwargs: events.append("save"),
+            ),
+        ):
+            mgr.save_checkpoint(self._save_path(), global_step=7)
+
+        assert events == ["release", "save", "save"]
+        assert f"step=7 rank={mgr.rank} stage=before_cleanup free_mib=512.0" in caplog.text
+        assert f"step=7 rank={mgr.rank} stage=after_cleanup free_mib=4096.0" in caplog.text
+
     @patch("verl.utils.checkpoint.megatron_checkpoint_manager.save_dist_checkpointing", return_value=None)
     def test_bridge_split_optimizer_extra(self, mock_save_dc):
         """With bridge, optimizer and extra go to SEPARATE dist_ckpt directories; model via bridge."""

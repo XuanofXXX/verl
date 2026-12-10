@@ -354,6 +354,7 @@ def rearrange_micro_batches(
     min_num_micro_batch=None,
     use_dynamic_bsz_balance=True,
     force_group_size=1,
+    lazy=False,
 ):
     """
     Split a batch into micro-batches by total token count, with optional DP sync and padding.
@@ -367,9 +368,10 @@ def rearrange_micro_batches(
         min_num_micro_batch (int, optional): force at least this many splits (pads empty ones).
         use_dynamic_bsz_balance (bool, optional): balance the computational workload between micro-batches
         force_group_size (int, optional): force consecutive samples to be in the same micro-batch (for RM training).
+        lazy (bool): materialize each selection on access rather than retaining all microbatch copies.
 
     Returns:
-        List[TensorDict]: the micro-batches.
+        List[TensorDict] or LazyTensorDictBatches: the micro-batches.
         List[List[int]]: index lists mapping each micro-batch back to original positions.
     """
     # this is per local micro_bsz
@@ -494,6 +496,9 @@ def rearrange_micro_batches(
             )
         # Place smaller micro-batches at both ends to reduce the bubbles exposed during the warm-up and cool-down.
         micro_bsz_idx = micro_bsz_idx[::2][::-1] + micro_bsz_idx[1::2]
+
+    if lazy:
+        return tu.LazyTensorDictBatches(batch, micro_bsz_idx), micro_bsz_idx
 
     micro_batches = []
 

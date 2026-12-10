@@ -24,6 +24,13 @@ import torch
 from megatron.core import parallel_state as mpu
 from megatron.core.packed_seq_params import PackedSeqParams
 
+try:
+    from megatron.core.context_parallel_layout.routes import build_thd_cp_partition_route
+except ModuleNotFoundError as exc:
+    if exc.name not in {"megatron.core.context_parallel_layout", "megatron.core.context_parallel_layout.routes"}:
+        raise
+    build_thd_cp_partition_route = None
+
 from verl.utils.device import is_npu_available
 
 logger = logging.getLogger(__file__)
@@ -242,6 +249,7 @@ def preprocess_thd_engine(
     min_local_rows: int | None = None,
     pad_to_length_bucket: int | None = None,
     cp_layout: ContextParallelLayout = "zigzag",
+    prebuild_cp_route: bool = False,
 ) -> tuple[torch.Tensor, PackedSeqParams, torch.Tensor | None]:
     """Pack nested THD sequences and shard their rows across CP ranks.
 
@@ -459,6 +467,12 @@ def preprocess_thd_engine(
         cu_seqlens_kv_padded=cu_seqlens_padded,
         **extra_packed_args,
     )
+    if prebuild_cp_route and cp_size > 1 and cp_layout == "zigzag" and build_thd_cp_partition_route is not None:
+        # Packing already copied these offsets to the host. Reuse them so the
+        # first hybrid-layer layout conversion needs no additional device sync.
+        packed_seq_params.cp_partition_route = build_thd_cp_partition_route(
+            torch.tensor(cu_seqlens_padded_cpu, dtype=torch.int32), cp_size, cp_rank, device=input_ids.device
+        )
     if pre_process:
         return input_ids_rmpad.unsqueeze(0), packed_seq_params, position_ids_rmpad.unsqueeze(0)
     else:

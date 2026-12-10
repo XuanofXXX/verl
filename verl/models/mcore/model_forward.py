@@ -138,7 +138,8 @@ def gptmodel_forward_model_engine(
     pre_process = unwrap_model(model).pre_process
     post_process = unwrap_model(model).post_process
 
-    fp8 = unwrap_model(model).config.fp8
+    config = unwrap_model(model).config
+    fp8 = config.fp8
     use_fp8_padding = fp8 in ["e4m3", "hybrid"]
 
     model_kwargs = {}
@@ -163,7 +164,10 @@ def gptmodel_forward_model_engine(
         # Rank-local THD rows + positions for every model and PP stage: rope LLMs only read positions
         # in MTP; MRoPE positions, when present, are read on every stage.
         input_ids_rmpad, packed_seq_params, position_ids_rmpad = preprocess_thd_engine(
-            input_ids, pre_process=True, **thd_kwargs
+            input_ids,
+            pre_process=True,
+            prebuild_cp_route=getattr(config, "experimental_attention_variant", None) in ("gdn", "gated_delta_net"),
+            **thd_kwargs,
         )
         if vision_model:
             input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(

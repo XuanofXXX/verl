@@ -38,9 +38,15 @@ from verl.utils.model import CausalLMOutputForPPO
 
 from .util import postprocess_thd_engine
 
+try:
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+except ImportError:
+    HybridModel = None
+
 _FUSED_FORWARD_MODE_ATTR = "_verl_fused_forward_mode"
 _HOOK_MODE = "hook"
 _LEGACY_MODE = "legacy"
+_HYBRID_MODE = "hybrid"
 
 
 def _supports_output_processor_hook(patching_model: torch.nn.Module) -> bool:
@@ -58,7 +64,11 @@ def _supports_output_processor_hook(patching_model: torch.nn.Module) -> bool:
 
 
 def _resolve_fused_forward_mode(patching_model: torch.nn.Module) -> str:
-    return _HOOK_MODE if _supports_output_processor_hook(patching_model) else _LEGACY_MODE
+    if _supports_output_processor_hook(patching_model):
+        return _HOOK_MODE
+    if HybridModel is not None and isinstance(patching_model, HybridModel):
+        return _HYBRID_MODE
+    return _LEGACY_MODE
 
 
 def _get_fused_forward_mode(model: torch.nn.Module) -> str:
@@ -66,7 +76,7 @@ def _get_fused_forward_mode(model: torch.nn.Module) -> str:
     mode = getattr(model, _FUSED_FORWARD_MODE_ATTR, None)
     if mode is None and hasattr(model, "language_model"):
         mode = getattr(model.language_model, _FUSED_FORWARD_MODE_ATTR, None)
-    return mode if mode in (_HOOK_MODE, _LEGACY_MODE) else _LEGACY_MODE
+    return mode if mode in (_HOOK_MODE, _LEGACY_MODE, _HYBRID_MODE) else _LEGACY_MODE
 
 
 def _use_output_processor_hook(model: torch.nn.Module) -> bool:
@@ -136,10 +146,11 @@ def fused_output_processor(
 
 def _get_patching_model(model: torch.nn.Module):
     model = unwrap_model(model)
-    if isinstance(model, GPTModel):
+    supported_types = (GPTModel,) if HybridModel is None else (GPTModel, HybridModel)
+    if isinstance(model, supported_types):
         return model
 
-    if not (hasattr(model, "language_model") and isinstance(model.language_model, GPTModel)):
+    if not (hasattr(model, "language_model") and isinstance(model.language_model, supported_types)):
         print(f"Model {model.__class__.__name__} is not a supported for fused forward")
         return None
 
@@ -154,6 +165,15 @@ def patch_fused_forward(model: torch.nn.Module):
     mode = getattr(model, _FUSED_FORWARD_MODE_ATTR, None)
     if mode is None:
         mode = _resolve_fused_forward_mode(model)
+        if mode == _HYBRID_MODE:
+            if getattr(model.config, "mtp_num_layers", 0) or getattr(model, "mtp_process", False):
+                raise NotImplementedError("HybridModel fused log probabilities do not support MTP")
+            if getattr(model.config, "use_mup", False):
+                raise NotImplementedError("HybridModel fused log probabilities do not support MuP logit scaling")
+            if getattr(model.config, "fine_grained_activation_offloading", False):
+                raise NotImplementedError("HybridModel fused log probabilities do not support fine-grained offloading")
+            if model.post_process and getattr(model.output_layer, "bias", None) is not None:
+                raise NotImplementedError("HybridModel fused log probabilities require a bias-free output layer")
         setattr(model, _FUSED_FORWARD_MODE_ATTR, mode)
 
     if mode == _HOOK_MODE:
@@ -164,7 +184,8 @@ def patch_fused_forward(model: torch.nn.Module):
     )
     if not hasattr(model, "forward_backup"):
         model.forward_backup = model.forward
-        model.forward = _fused_GPTModel_forward.__get__(model, model.__class__)
+        forward = _fused_HybridModel_forward if mode == _HYBRID_MODE else _fused_GPTModel_forward
+        model.forward = forward.__get__(model, model.__class__)
 
 
 def unpatch_fused_forward(model: torch.nn.Module):
@@ -208,11 +229,14 @@ def fused_forward_model_engine(vision_model: bool = False):
             cp_layout=cp_layout,
             local_cp_size=local_cp_size,
         )
-        input_ids_rmpad, packed_seq_params, _ = preprocess_thd_engine(
-            input_ids, pre_process=pre_process or vision_model, **thd_kwargs
+        input_ids_rmpad, packed_seq_params, packed_position_ids = preprocess_thd_engine(
+            input_ids,
+            pre_process=pre_process or vision_model,
+            prebuild_cp_route=getattr(config, "experimental_attention_variant", None) in ("gdn", "gated_delta_net"),
+            **thd_kwargs,
         )
         attention_mask = None
-        position_ids_rmpad = None
+        position_ids_rmpad = packed_position_ids if _get_fused_forward_mode(model) == _HYBRID_MODE else None
         if vision_model:
             input_ids_rmpad, attention_mask, position_ids_rmpad = preprocess_vlm_thd_engine(
                 model, input_ids, input_ids_rmpad, packed_seq_params, position_ids, pad_token_id, **thd_kwargs
@@ -317,6 +341,60 @@ def fused_forward_model_engine(vision_model: bool = False):
         return output
 
     return fused_forward_model_engine_inner
+
+
+def _fused_HybridModel_forward(
+    model,
+    input_ids: Tensor,
+    position_ids: Tensor,
+    attention_mask: Tensor,
+    decoder_input: Tensor = None,
+    labels: Tensor = None,
+    *,
+    temperature: float = 1.0,
+    **kwargs,
+) -> CausalLMOutputForPPO | Tensor:
+    """Reuse native HybridModel execution up to its normalized hidden-state output.
+
+    Only the outer model's output head is bypassed. HybridStack.post_process
+    stays unchanged, so final normalization, CP and activation recomputation
+    follow the native path. MTP and MuP are rejected when installing the adapter.
+    """
+    post_process = model.post_process
+    if post_process and labels is None:
+        raise ValueError("HybridModel fused log probabilities require labels")
+    if kwargs.get("inference_context") is not None or kwargs.get("inference_params") is not None:
+        raise NotImplementedError("HybridModel fused log probabilities do not support cached inference")
+
+    model.post_process = False
+    try:
+        hidden_states = model.forward_backup(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            attention_mask=attention_mask,
+            decoder_input=decoder_input,
+            labels=None,
+            **kwargs,
+        )
+    finally:
+        model.post_process = post_process
+
+    if not post_process:
+        return hidden_states
+
+    output_weight = model.shared_embedding_or_output_weight() if model.share_embeddings_and_output_weights else None
+    return fused_output_processor(
+        hidden_states=hidden_states,
+        output_layer=model.output_layer,
+        output_weight=output_weight,
+        labels=labels,
+        context=FusedOutputProcessorContext(temperature=temperature),
+        config=model.config,
+        input_ids=input_ids,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+        decoder_input=decoder_input,
+    )
 
 
 def _fused_GPTModel_forward(

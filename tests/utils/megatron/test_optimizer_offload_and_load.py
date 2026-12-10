@@ -13,6 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 import torch.distributed as dist
 from megatron.core import parallel_state as mpu
@@ -102,6 +105,34 @@ def precision_aware_optimizer_is_on_device(optimizer, device):
 
 
 # ==== Tests ==== #
+
+
+def test_v1_muon_momentum_survives_offload_between_steps(monkeypatch):
+    muon = pytest.importorskip("megatron.core.optimizer.emerging_optimizers").TensorParallelMuon
+    from verl.utils import megatron_utils
+    from verl.workers.engine.megatron.transformer_impl import MegatronEngineWithLMHead
+
+    monkeypatch.setattr(megatron_utils, "get_global_memory_buffer", lambda: SimpleNamespace(buffer={}))
+    param = torch.nn.Parameter(torch.eye(16, device="cuda"))
+    reference = torch.nn.Parameter(param.detach().clone())
+    optimizer, reference_optimizer = muon([param]), muon([reference])
+    engine = MegatronEngineWithLMHead.__new__(MegatronEngineWithLMHead)
+    engine.optimizer = ChainedOptimizer([SimpleNamespace(optimizer=optimizer)])
+
+    for grad in (torch.eye(16, device="cuda"), torch.ones_like(param)):
+        param.grad = grad.clone()
+        reference.grad = grad.clone()
+        optimizer.step()
+        reference_optimizer.step()
+        engine.to("cpu", model=False, grad=False)
+        torch.cuda.synchronize()
+        momentum = optimizer.state[param]["momentum_buffer"]
+        assert momentum.device.type == "cpu"
+        expected = reference_optimizer.state[reference]["momentum_buffer"]
+        torch.testing.assert_close(momentum, expected.cpu())
+        engine.to("cuda", model=False, grad=False)
+        torch.testing.assert_close(optimizer.state[param]["momentum_buffer"], expected)
+        torch.testing.assert_close(param, reference)
 
 
 def test_precision_aware_optimizer_offload_and_load(tmp_path):

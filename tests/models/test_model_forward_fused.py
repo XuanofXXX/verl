@@ -126,6 +126,7 @@ def test_engine_hook_context_and_current_thd_arguments(monkeypatch):
     assert preprocess_calls == [
         {
             "pre_process": True,
+            "prebuild_cp_route": False,
             "use_fp8_padding": True,
             "min_local_rows": 64,
             "pad_to_length_bucket": None,
@@ -171,6 +172,7 @@ def test_megatron_bridge_wrapper_chain_reaches_native_hook(monkeypatch):
         mtp_num_layers=0,
         use_mup=False,
         sequence_parallel=False,
+        moe_n_hash_layers=0,
     )
     model.share_embeddings_and_output_weights = False
     model.mtp_process = False

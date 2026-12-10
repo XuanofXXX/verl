@@ -46,7 +46,7 @@ def compute_transformers_input_shapes(batches, meta_info):
     return input_shapes
 
 
-def make_batch_generator(batches, vpp_size):
+def make_batch_generator(batches, vpp_size, micro_batch_metadata=None):
     """
     Creates a batch generator suitable for Megatron pipeline parallelism,
     handling virtual pipeline parallelism (VPP).
@@ -57,15 +57,20 @@ def make_batch_generator(batches, vpp_size):
     Args:
         batches: An iterable (e.g., list) of micro-batches.
         vpp_size (int): The virtual pipeline model parallel size.
+        micro_batch_metadata (dict, optional): common metadata assigned when a batch is consumed.
 
     Returns:
         An iterator or a list of iterators over the micro-batches.
     """
+
+    def iterate():
+        for batch in batches:
+            if micro_batch_metadata:
+                from verl.utils.tensordict_utils import assign_non_tensor
+
+                assign_non_tensor(batch, **micro_batch_metadata)
+            yield batch
+
     if vpp_size > 1:
-        # has vpp
-        batch_generator = [batches] * vpp_size  # number of vpp chunks
-        batch_generator = [iter(b) for b in batch_generator]
-    else:
-        # no vpp
-        batch_generator = iter(batches)
-    return batch_generator
+        return [iterate() for _ in range(vpp_size)]
+    return iterate()

@@ -180,8 +180,19 @@ def set_backward_method(backward_method: BackwardEnum):
     _config._backward = backward_method
 
 
+def _entropy_projection_config(*, split_backward=False):
+    # The large accumulator spills heavily on SM80 for both the forward
+    # projection and the split backward that recomputes logits.
+    sm80 = is_cuda_available and torch.version.cuda is not None and get_device_capability() == (8, 0)
+    m, n, warps = (64, 128, 4) if sm80 else (128, 256, 8)
+    blocks = {"BLOCK_SIZE_M": m, "BLOCK_SIZE_N": n, "BLOCK_SIZE_K": 32}
+    if split_backward:
+        blocks["GROUP_SIZE_M"] = 16
+    return triton.Config(blocks, num_stages=3, num_warps=warps)
+
+
 @triton.autotune(
-    configs=[triton.Config({"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32}, num_stages=3, num_warps=8)],
+    configs=[_entropy_projection_config()],
     key=["num_tokens", "hidden_size", "vocab_size"],
 )
 @triton.jit
@@ -1375,13 +1386,7 @@ def efficient_entropy_backward_kernel_general_d_logits(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config(
-            {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 16},
-            num_stages=3,
-            num_warps=8,
-        ),
-    ],
+    configs=[_entropy_projection_config(split_backward=True)],
     key=["num_tokens", "hidden_size", "vocab_size"],
 )
 @triton.jit

@@ -510,6 +510,27 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
     return selected_batch
 
 
+class LazyTensorDictBatches:
+    """Re-iterable microbatch selections, without retaining their tensor copies.
+
+    Every access constructs an independent TensorDict, so interleaved VPP
+    iterators cannot mutate each other's microbatch fields. The source batch
+    must remain unchanged until all iterators finish.
+    """
+
+    def __init__(self, batch, partitions):
+        self.batch = batch
+        self.partitions = partitions
+
+    def __len__(self):
+        return len(self.partitions)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return type(self)(self.batch, self.partitions[index])
+        return index_select_tensor_dict(self.batch, self.partitions[index])
+
+
 def union_tensor_dict(tensor_dict1: TensorDict, tensor_dict2: TensorDict) -> TensorDict:
     """Merge two TensorDicts, adding keys from the second to the first.
 
