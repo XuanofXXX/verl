@@ -61,6 +61,8 @@ from verl.workers.rollout.utils import (
     qwen2_5_vl_dedup_image_tokens,
     run_uvicorn,
 )
+from verl.workers.rollout.vllm_rollout.output_fairness import OutputBudget
+from verl.workers.rollout.vllm_rollout.sync_trace import FrontendTrace, mark
 from verl.workers.rollout.vllm_rollout.utils import (
     VLLM_LORA_INT_ID,
     VLLM_LORA_NAME,
@@ -494,6 +496,11 @@ class vLLMHttpServer:
 
         engine_client = AsyncLLM.from_vllm_config(vllm_config=vllm_config, usage_context=usage_context, **kwargs)
 
+        budget_ms = int(os.getenv("VERL_VLLM_OUTPUT_BUDGET_MS", "0"))
+        if budget_ms:
+            self._output_budget = OutputBudget(engine_client.engine_core, budget_ms)
+            mark(self, "output_budget", budget_ms=budget_ms)
+
         # Don't keep the dummy data in memory
         await engine_client.reset_mm_cache()
         # A sampled <|image_pad|>/<|video_pad|> has no image behind it, and every consumer of the
@@ -531,6 +538,8 @@ class vLLMHttpServer:
             logger.info(f"Initializing a V1 LLM engine with config: {vllm_config}")
 
         self.engine = engine_client
+        if os.getenv("VERL_SYNC_TRACE") == "1":
+            self._sync_trace = FrontendTrace(self)
         self._server_port, self._server_task = await run_uvicorn(app, args, self._server_address)
 
     async def run_headless(self, args: argparse.Namespace):
@@ -678,6 +687,9 @@ class vLLMHttpServer:
         if rejected is not None:
             return rejected
 
+        # A pause reply can now run before the frontend delivers older completions.
+        # Capture the version after admission (parked calls may span a weight sync).
+        admitted_step = self.global_steps
         with RLInsightLogger.trace_state(
             "vllm_generate",
             state_lane_id=ray.get_runtime_context().get_actor_name(),
@@ -704,7 +716,7 @@ class vLLMHttpServer:
                     self._admitting -= 1
             assert final_res is not None
 
-        extra_fields = {"global_steps": self.global_steps}
+        extra_fields = {"global_steps": admitted_step}
         # Handle abort case: when the request is aborted by pause_generation(abort),
         # outputs may be empty. Return empty results with stop_reason="aborted"
         # instead of crashing with "IndexError: list index out of range".
@@ -773,6 +785,11 @@ class vLLMHttpServer:
                 extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
                 extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
                 extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
+        trace = getattr(self, "_sync_trace", None)
+        if trace is not None:
+            trace.finished += 1
+            trace.aborted += int(stop_reason == "aborted")
+            trace.route_bytes += getattr(routed_experts, "nbytes", 0)
         return TokenOutput(
             token_ids=token_ids,
             log_probs=log_probs,
@@ -1027,7 +1044,10 @@ class vLLMHttpServer:
         self.global_steps = global_steps
 
     async def wait_for_requests_to_drain(self):
+        start = time.monotonic()
+        mark(self, "drain_enter")
         await self.engine.wait_for_requests_to_drain()
+        mark(self, "drain_return", elapsed_s=time.monotonic() - start)
 
     async def abort_all_requests(
         self,
@@ -1093,7 +1113,11 @@ class vLLMHttpServer:
             self._submission_paused = True
             self._rejecting = reject_request
             self._resume_event.clear()
-            deadline = time.monotonic() + _GATE_BARRIER_TIMEOUT_S
+            start = time.monotonic()
+            mark(
+                self, "abort_enter", admitting=self._admitting, active=len(self.engine.output_processor.request_states)
+            )
+            deadline = start + _GATE_BARRIER_TIMEOUT_S
             while self._admitting > 0:
                 if time.monotonic() > deadline:
                     logger.warning(
@@ -1106,6 +1130,8 @@ class vLLMHttpServer:
             # Snapshot request IDs before pausing for reporting
             request_ids = list(self.engine.output_processor.request_states.keys())
 
+            pause = time.monotonic()
+            mark(self, "pause_call", gate_s=pause - start, admitting=self._admitting, active=len(request_ids))
             # pause_generation with wait_for_inflight_requests=False will:
             # 1. Set engine to paused state (new requests are accepted but not scheduled)
             # 2. Abort all in-flight requests
@@ -1121,7 +1147,12 @@ class vLLMHttpServer:
                 clear_cache=reset_prefix_cache,
             )
 
-            logger.info(f"Aborted {len(request_ids)} requests: {request_ids}")
+            mark(
+                self,
+                "pause_return",
+                pause_s=time.monotonic() - pause,
+                active=len(self.engine.output_processor.request_states),
+            )
             return {"aborted_count": len(request_ids), "request_ids": request_ids}
 
         except Exception:
@@ -1560,6 +1591,8 @@ class vLLMReplica(RolloutReplica):
         vLLMHttpServer.abort_all_requests(). reset_prefix_cache and
         reject_request apply only when abort_only is False.
         """
+        start = time.monotonic()
+        mark(self, "abort_send")
         results = await asyncio.gather(
             *[
                 server.abort_all_requests.remote(
@@ -1571,6 +1604,7 @@ class vLLMReplica(RolloutReplica):
             ]
         )
 
+        mark(self, "abort_received", elapsed_s=time.monotonic() - start)
         total_aborted = sum(r.get("aborted_count", 0) for r in results)
         all_request_ids = []
         for r in results:
@@ -1622,7 +1656,10 @@ class vLLMReplica(RolloutReplica):
     async def release_kv_cache(self):
         # Drain all in-flight requests so that vLLM worker threads go idle
         # before we touch engine.release_kv_cache()
+        start = time.monotonic()
+        mark(self, "drain_send")
         await self.servers[0].wait_for_requests_to_drain.remote()
+        mark(self, "drain_received", elapsed_s=time.monotonic() - start)
         await asyncio.gather(*[server.release_kv_cache.remote() for server in self.servers])
 
     # -----------------------------------------------------------------------

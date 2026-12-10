@@ -14,6 +14,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -52,6 +53,7 @@ def test_small_refills_rotate_across_all_agent_workers(monkeypatch, batch_sizes)
     seen = [[] for _ in range(8)]
     manager = AgentLoopManagerTQ.__new__(AgentLoopManagerTQ)
     manager._next_worker = 0
+    manager.rollout_config = SimpleNamespace(name="vllm", scheduling_policy="fcfs")
     manager.agent_loop_workers = [
         SimpleNamespace(
             generate_sequences=SimpleNamespace(remote=lambda batch, i=i: seen[i].extend(batch["index"].tolist()))
@@ -71,6 +73,77 @@ def test_small_refills_rotate_across_all_agent_workers(monkeypatch, batch_sizes)
     if offset == 32:
         assert [len(worker) * 32 for worker in seen] == [128] * 8
     manager.generate_sequences(TensorDict({}, batch_size=[0]))
+
+
+@pytest.mark.asyncio
+async def test_prompt_priorities_survive_sharding_sessions_and_refill(monkeypatch):
+    manager = AgentLoopManagerTQ.__new__(AgentLoopManagerTQ)
+    manager._next_worker = 0
+    manager._next_prompt_priority = 1
+    manager.rollout_config = SimpleNamespace(name="vllm", scheduling_policy="priority", n=3)
+    chunks = []
+    manager.agent_loop_workers = [
+        SimpleNamespace(generate_sequences=SimpleNamespace(remote=chunks.append)) for _ in range(2)
+    ]
+    monkeypatch.setattr(module.ray, "get", lambda refs: refs)
+    for size in (4, 1, 1):
+        manager.generate_sequences(TensorDict({"index": torch.arange(size)}, batch_size=[size]))
+    priorities = [row["priority"] for chunk in chunks for row in chunk.unbind(0)]
+    assert priorities == list(range(1, 7))
+
+    explicit = TensorDict({"priority": torch.tensor([77])}, batch_size=[1])
+    manager.generate_sequences(explicit)
+    assert chunks[-1]["priority"].item() == 77
+    manager.rollout_config.scheduling_policy = "fcfs"
+    manager.generate_sequences(TensorDict({"index": torch.arange(1)}, batch_size=[1]))
+    assert "priority" not in chunks[-1]
+
+    seen = []
+
+    async def run_session(*args, session_id, priority, **kwargs):
+        seen.append((session_id, priority))
+
+    async def put(**kwargs):
+        pass
+
+    monkeypatch.setattr(module.tq, "async_kv_put", put)
+    worker = SimpleNamespace(
+        config=SimpleNamespace(actor_rollout_ref=SimpleNamespace(rollout=manager.rollout_config)),
+        _run_agent_loop=run_session,
+    )
+    worker_cls = module.AgentLoopWorkerTQ.__ray_metadata__.modified_class
+    await worker_cls._run_prompt(worker, {"uid": "group", "priority": priorities[-1]}, {}, {"validate": False})
+    assert sorted(seen) == [(0, 6), (1, 6), (2, 6)]
+
+
+def test_running_progress_counts_sessions_once():
+    sampler = ReplayBuffer.__new__(ReplayBuffer)
+    sampler.running_keys = {"train": {"a", "b", "c"}}
+    sampler.partitions = {"train": dict.fromkeys(["a_0_0", "a_0_1", "a_1_0", "b_0_0", "finished_0_0"])}
+    assert sampler._running_group_progress("train") == {0: 1, 1: 1, 2: 1}
+
+
+@pytest.mark.asyncio
+async def test_deterministic_siblings_have_distinct_request_ids():
+    from verl.experimental.agent_loop.single_turn_agent_loop import SingleTurnAgentLoop
+
+    generate = AsyncMock(side_effect=RuntimeError("stop after dispatch"))
+    loop = SimpleNamespace(
+        rollout_config=SimpleNamespace(full_determinism=True, scheduling_policy="priority", name="vllm"),
+        process_multi_modal_info=AsyncMock(return_value={}),
+        _get_mm_processor_kwargs=Mock(return_value=None),
+        _assert_mm_supported=Mock(),
+        ct_build_initial_tokens=AsyncMock(return_value=[1]),
+        build_sglang_video_payload=Mock(return_value=None),
+        server_manager=SimpleNamespace(generate=generate),
+    )
+    for session in (0, 1):
+        with pytest.raises(RuntimeError, match="stop after dispatch"):
+            await SingleTurnAgentLoop.run(loop, {}, raw_prompt=[], priority=7, session_id=session)
+    assert [(c.kwargs["priority"], c.kwargs["request_id"]) for c in generate.await_args_list] == [
+        (7, "det-7-0"),
+        (7, "det-7-1"),
+    ]
 
 
 @pytest.mark.asyncio

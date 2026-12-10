@@ -66,14 +66,20 @@ class ALFWorldProcessEnvironment:
     """Keep native planner state and its global Python translator outside Ray workers."""
 
     def __init__(self, game_file, timeout=120):
+        import os
         import subprocess
         import sys
 
         self.timeout = timeout
         # Run this file directly: importing the agent_loop package in a child
         # would unnecessarily initialize torch/Ray for every environment.
+        # This short-lived CPU planner does not need a fresh GPU compilation cache.
+        # Pass the opt-out before Python startup, when the environment hook runs.
+        child_env = os.environ.copy()
+        child_env["VERL_SKIP_RUNTIME_CACHE_ISOLATION"] = "1"
         self.process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), str(Path(game_file).resolve())],
+            env=child_env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,

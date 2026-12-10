@@ -312,6 +312,13 @@ async def async_kv_batch_meta2batch_meta(meta: KVBatchMeta) -> BatchMeta:
             fields = [fields]
         batch_meta = batch_meta.select_fields(fields)
 
+    # Project metadata before fetching tensors: dropping fields after get_data
+    # still materializes a full CPU copy on every model-parallel rank.
+    excluded_fields = (meta.extra_info or {}).get("tq_exclude_fields", ())
+    if excluded_fields:
+        batch_meta = batch_meta.select_fields(
+            [name for name in batch_meta.field_names if name not in excluded_fields]
+        )
     batch_meta.extra_info = meta.extra_info
     return batch_meta
 

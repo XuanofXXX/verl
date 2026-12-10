@@ -14,6 +14,8 @@ excludes:
   - "*.ckpt"
   - "*.tar.gz"
   - "data/"
+  # Hydra's data config group is part of the trainer source.
+  - "!/verl/trainer/config/data/"
   - "wandb/"
   - "tensorboard_logs/"
   - "rollout_data/"

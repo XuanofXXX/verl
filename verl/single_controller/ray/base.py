@@ -15,6 +15,7 @@ import inspect
 import logging
 import os
 import socket
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -110,6 +111,43 @@ def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple
     return addr, str(port)
 
 
+def _prefer_same_site(pg_scheme, bundle):
+    """Pin uniform STRICT_PACK groups to physical hosts, filling the largest sites first."""
+    prefix = "verl_host:"
+    sites = defaultdict(list)
+    unknown = []
+    count = len(pg_scheme[0])
+    for resources in ray._private.state.available_resources_per_node().values():
+        if any(resources.get(key, 0) < amount * count for key, amount in bundle.items()):
+            continue
+        for key, capacity in resources.items():
+            # Ignore synthetic Ray placement group resources (suffix _group_...).
+            if not key.startswith(prefix) or "_group_" in key or capacity < 1:
+                continue
+            host = key.removeprefix(prefix)
+            site, separator, _ = host.partition("-")
+            if separator:
+                sites[site].append(key)
+            else:
+                unknown.append(key)
+            break
+
+    if not sites and not unknown:
+        return  # Ordinary Ray cluster without physical host resources.
+    sizes = {site: len(hosts) for site, hosts in sites.items()}
+    hosts = [key for site in sorted(sites, key=lambda s: (-sizes[s], s)) for key in sorted(sites[site])]
+    selected = (hosts + unknown)[: len(pg_scheme)]
+    if len(selected) < len(pg_scheme):
+        logger.warning("[actor_placement] Insufficient advertised hosts, leaving placement to Ray")
+        return
+    if max(sizes.values(), default=0) < len(pg_scheme):
+        logger.warning("[actor_placement] No confirmed single site fits, allowing cross-site Actor placement")
+    print(f"[actor_placement] eligible={sizes} unknown={len(unknown)} selected={selected}", flush=True)
+    for bundles, key in zip(pg_scheme, selected, strict=True):
+        # STRICT_PACK puts every GPU in this group on the first bundle's host.
+        bundles[0][key] = 1
+
+
 class RayResourcePool(ResourcePool):
     def __init__(
         self,
@@ -131,6 +169,7 @@ class RayResourcePool(ResourcePool):
         self.pgs = None
         self.detached = detached
         self.accelerator_type = accelerator_type
+        self.prefer_same_site = False
 
     def get_placement_groups(self, strategy="STRICT_PACK", name=None, device_name="cuda"):
         if self.pgs is not None:
@@ -153,6 +192,9 @@ class RayResourcePool(ResourcePool):
             if self.accelerator_type is not None:
                 bundle[self.accelerator_type] = 1e-4
         pg_scheme = [[bundle.copy() for _ in range(process_count)] for process_count in self._store]
+
+        if self.prefer_same_site and strategy == "STRICT_PACK" and len(pg_scheme) > 1 and len(set(self._store)) == 1:
+            _prefer_same_site(pg_scheme, bundle)
 
         lifetime = "detached" if self.detached else None
 
@@ -195,6 +237,7 @@ class ResourcePoolManager:
     mapping: dict[int, str]
     max_colocate_count: int = 3
     resource_pool_dict: dict[str, RayResourcePool] = field(default_factory=dict)
+    same_site_pool: str | None = None
 
     def __post_init__(self):
         # Mirror the cap in RayResourcePool so the bundle CPU count matches what it creates.
@@ -220,6 +263,7 @@ class ResourcePoolManager:
                 max_colocate_count=self.max_colocate_count,
                 name_prefix=resource_pool_name,
             )
+            resource_pool.prefer_same_site = resource_pool_name == self.same_site_pool
             self.resource_pool_dict[resource_pool_name] = resource_pool
 
         self._check_resource_available()

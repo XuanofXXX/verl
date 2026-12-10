@@ -16,10 +16,16 @@ def process_env(monkeypatch):
     popen = subprocess.Popen
     server = """
 import json
+import os
 import sys
 for line in sys.stdin:
     request = json.loads(line)
     action = request.get("action")
+    if action == "cache_environment":
+        print(json.dumps({"result": {key: os.environ.get(key) for key in [
+            "VERL_SKIP_RUNTIME_CACHE_ISOLATION", "TRITON_CACHE_DIR"
+        ]}}), flush=True)
+        continue
     if action == "timeout":
         continue
     if action == "eof":
@@ -101,3 +107,20 @@ def test_broken_stdin_does_not_skip_process_and_stdout_cleanup():
     env.close()
     env.process.wait.assert_called_once_with(timeout=5)
     env.process.stdout.close.assert_called_once_with()
+
+
+def test_cpu_child_skips_cache_isolation_without_changing_parent(process_env, monkeypatch, tmp_path):
+    monkeypatch.delenv("VERL_SKIP_RUNTIME_CACHE_ISOLATION", raising=False)
+    inherited_cache = str(tmp_path / "parent-triton")
+    monkeypatch.setenv("TRITON_CACHE_DIR", inherited_cache)
+    env = ALFWorldProcessEnvironment("unused", timeout=5)
+    try:
+        assert env.step("cache_environment") == {
+            "VERL_SKIP_RUNTIME_CACHE_ISOLATION": "1",
+            "TRITON_CACHE_DIR": inherited_cache,
+        }
+        assert "VERL_SKIP_RUNTIME_CACHE_ISOLATION" not in os.environ
+        assert os.environ["TRITON_CACHE_DIR"] == inherited_cache
+        assert not (tmp_path / "parent-triton").exists()
+    finally:
+        env.close()

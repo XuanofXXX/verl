@@ -272,3 +272,74 @@ def test_snapshot_rejects_headless_node_without_touching_engine():
             await server.snapshot()
 
     asyncio.run(main())
+
+
+def test_sync_trace_separates_pause_from_drain(capsys):
+    async def main():
+        server = _make_server()
+        server.engine.output_processor.request_states["private-request"] = object()
+        result = await server.abort_all_requests()
+        assert result["request_ids"] == ["private-request"]
+        assert server.engine.drain_calls == 0
+        await server.wait_for_requests_to_drain()
+        assert server.engine.drain_calls == 1
+
+    asyncio.run(main())
+    log = capsys.readouterr().out
+    assert "private-request" not in log
+    assert "gate_s=" in log and "pause_s=" in log
+    assert log.index("abort_enter") < log.index("pause_call") < log.index("pause_return") < log.index("drain_enter")
+    assert log.index("drain_enter") < log.index("drain_return")
+
+
+def test_frontend_trace_observes_delayed_tick_and_queue(monkeypatch):
+    import weakref
+
+    from verl.workers.rollout.vllm_rollout import sync_trace
+
+    async def main():
+        server = _make_server()
+        queue = asyncio.Queue()
+        queue.put_nowait(object())
+        server.engine.engine_core = SimpleNamespace(outputs_queue=queue)
+        monkeypatch.setattr(sync_trace.threading.Thread, "start", lambda self: None)
+        trace = sync_trace.FrontendTrace(server)
+        trace.last_tick -= 4
+        server._admitting = 3
+        trace._tick(weakref.ref(server))
+        assert trace.max_lag >= 3
+        assert trace.snapshot == {"admitting": 3, "active": 0, "queued_batches": 1}
+        assert queue.qsize() == 1
+        assert "main" in sync_trace._stack(sync_trace.threading.get_ident())
+
+    asyncio.run(main())
+
+
+def test_delayed_abort_output_keeps_admitted_weight_version(monkeypatch):
+    from contextlib import nullcontext
+
+    from omegaconf import OmegaConf
+
+    async def main():
+        server = _make_server()
+        server.config = OmegaConf.create({"max_model_len": 64, "full_determinism": False})
+        server.model_config = SimpleNamespace(processor=None, lora_rank=0, lora={})
+        server._submission_paused = True
+        server._resume_event.clear()
+        monkeypatch.setattr(vllm_async_server.ray, "get_runtime_context", lambda: SimpleNamespace(get_actor_name=str))
+        monkeypatch.setattr(vllm_async_server.RLInsightLogger, "trace_state", lambda *a, **kw: nullcontext())
+
+        async def generate(**kwargs):
+            await server.set_global_steps(9)
+            yield SimpleNamespace(outputs=[])
+
+        server.engine.generate = generate
+        task = asyncio.create_task(server.generate([1], {"max_tokens": 1}, "delayed"))
+        await asyncio.sleep(0)
+        assert not task.done()
+        await server.set_global_steps(8)
+        await server.open_submission_gate()
+        result = await task
+        assert result.extra_fields["global_steps"] == 8
+
+    asyncio.run(main())

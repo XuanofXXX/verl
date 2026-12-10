@@ -338,10 +338,10 @@ class NCCLCheckpointEngine(CheckpointEngine):
         send_buf, recv_buf = self.send_buf, self.recv_buf
         broadcast_op = None
 
-        # In the case of multi senders, the broadcast and all-gather kernels must
-        # be queued in a deterministic order, otherwise the NCCL kernel may deadlock.
-        # Moreover the wait_for_complete() function only waits for the NCCL kernel to be enqueued,
-        # not for the kernel to finish.
+        # With multiple senders, finish each broadcast on every actor participant
+        # before the generator can launch another TP/EP gather. Merely matching
+        # host enqueue order does not prevent overlapping NCCL communicators from
+        # blocking each other on the GPU (notably with CUDA_DEVICE_MAX_CONNECTIONS=1).
         pipelined = self.num_senders == 1
 
         start_time = time.time()
@@ -378,9 +378,12 @@ class NCCLCheckpointEngine(CheckpointEngine):
             send_buf[offset : offset + tensor_meta.chunk_size] = cp.asarray(chunk)
             offset += tensor_meta.chunk_size
 
-            # keep the relays in step: no-op once the bucket's broadcast has already been drained
+            # Ray only waits for enqueue. Fence the GPU as well, matching the
+            # relays, before advancing the collective weight generator again.
             if not pipelined and broadcast_op is not None:
                 await broadcast_op.wait_for_complete()
+                torch.cuda.synchronize()
+                broadcast_op = None
 
         # broadcast last bucket
         torch.cuda.synchronize()
@@ -421,6 +424,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
         async for tensor_meta, _ in split_weight_chunks(weights, self.bucket_size, meta_only=True):
             if offset + tensor_meta.chunk_size > self.bucket_size:
                 collective.broadcast(self.recv_buf[:offset], src_rank=0, group_name=self.group_name)
+                # Do not let the next expert gather overtake this broadcast.
+                # This must match the source's per-bucket completion fence.
+                torch.cuda.synchronize()
                 offset = 0
 
             offset += tensor_meta.chunk_size

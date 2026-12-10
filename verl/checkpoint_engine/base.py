@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
@@ -519,10 +520,21 @@ class CheckpointEngineManager:
             ray.get(self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
             return {}
 
+        start = time.monotonic()
+
+        def phase(name):
+            print(
+                f"[weight_sync] ts={time.time():.6f} step={global_steps} phase={name} "
+                f"sync_elapsed_s={time.monotonic() - start:.6f}",
+                flush=True,
+            )
+
         # 1. abort and save all unfinished requests for partial rollout
+        phase("abort")
         await self.abort_replicas()
 
         # 2. create a temporay worker group for all replicas
+        phase("worker_group")
         workers = []
         for replica in self.replicas:
             workers.extend(replica.workers)
@@ -530,12 +542,15 @@ class CheckpointEngineManager:
         actor_wg = self.actor_wg
 
         # 3. release kv_cache before weight sync (weights stay in place)
+        phase("release_kv")
         await self.release_kv_cache_replicas()
 
         # 4. build process group
+        phase("build_group")
         self.build_process_group(rollout)
 
         # 5. update weights of all workers
+        phase("transfer")
         results = ray.get(
             actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
             + rollout.update_weights(global_steps=global_steps)
@@ -547,6 +562,7 @@ class CheckpointEngineManager:
             if isinstance(result, dict):
                 sync_metrics.update(result)
 
+        phase("finalize")
         # 6. finalize all workers
         ray.get(
             actor_wg.execute_checkpoint_engine(["finalize"] * actor_wg.world_size)
@@ -554,11 +570,14 @@ class CheckpointEngineManager:
         )
 
         # 7. restore kv_cache after weight sync
+        phase("resume_kv")
         await self.resume_kv_cache_replicas()
 
         # 8. resume all unfinished requests for partial rollout
+        phase("resume_generation")
         await self.resume_generation_replicas()
 
+        phase("done")
         return sync_metrics
 
 

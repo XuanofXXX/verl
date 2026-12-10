@@ -36,7 +36,8 @@ from verl.trainer.ppo.metric_utils import (
     infer_rollout_moe_num_experts,
 )
 from verl.utils.ray_utils import auto_await
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensordict_utils import assign_non_tensor_stack, list_of_dict_to_tensordict
+from verl.utils.transferqueue_notify import require_data_update_ack
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -58,6 +59,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         tq.init()
+        require_data_update_ack(tq.get_client().storage_manager)
         self.background_tasks = set()
 
     async def generate_sequences(self, batch: TensorDict) -> None:
@@ -281,6 +283,7 @@ class AgentLoopManagerTQ(AgentLoopManager):
     def __init__(self, *args, **kwargs):
         self.agent_loop_workers_class = AgentLoopWorkerTQ
         self._next_worker = 0
+        self._next_prompt_priority = 1
         super().__init__(*args, **kwargs)
 
     @classmethod
@@ -301,6 +304,17 @@ class AgentLoopManagerTQ(AgentLoopManager):
         """
         if len(prompts) == 0:
             return
+        if (
+            self.rollout_config.name == "vllm"
+            and self.rollout_config.scheduling_policy == "priority"
+            and "priority" not in prompts
+        ):
+            # Assign before sharding so siblings share a priority across workers
+            # and later DAPO refills queue behind previously submitted groups.
+            start = self._next_prompt_priority
+            self._next_prompt_priority += len(prompts)
+            assign_non_tensor_stack(prompts, "priority", list(range(start, self._next_prompt_priority)))
+
         # DAPO refills can contain fewer prompts than workers. Always starting
         # at worker 0 concentrates their sessions/subprocess pipes on that actor.
         workers = self.agent_loop_workers[self._next_worker :] + self.agent_loop_workers[: self._next_worker]

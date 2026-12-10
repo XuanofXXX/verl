@@ -67,3 +67,35 @@ def test_async_bridge_loop_reused_between_calls():
         assert tqu._ASYNC_BRIDGE_LOOP is first_loop
     finally:
         tqu._shutdown_async_bridge_runtime()
+
+
+@pytest.mark.parametrize("fields", [None, ["input_ids", "routed_experts", "sc_topk_ids", "sc_topk_logprobs"]])
+def test_kv_projection_drops_sampler_payload_before_fetch(monkeypatch, fields):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    class Meta:
+        size = 1
+
+        def __init__(self, names):
+            self.field_names = names
+
+        def select_fields(self, names):
+            return Meta(names)
+
+    names = ["input_ids", "routed_experts", "sc_topk_ids", "sc_topk_logprobs"]
+    stored = Meta(names)
+    client = SimpleNamespace(async_kv_retrieve_meta=AsyncMock(return_value=stored))
+    monkeypatch.setattr(tqu, "TQ_INITIALIZED", True)
+    monkeypatch.setattr(tqu, "tq", SimpleNamespace(get_client=lambda: client))
+    meta = SimpleNamespace(
+        keys=["sample"], partition_id="train", fields=fields,
+        extra_info={"tq_exclude_fields": ["sc_topk_ids", "sc_topk_logprobs"]},
+    )
+    projected = tqu._run_async_in_temp_loop(tqu.async_kv_batch_meta2batch_meta, meta)
+    assert projected.field_names == ["input_ids", "routed_experts"]
+    assert stored.field_names == names
+    # The next update fetch still sees the sampler tensors.
+    meta.extra_info = {}
+    unfiltered = tqu._run_async_in_temp_loop(tqu.async_kv_batch_meta2batch_meta, meta)
+    assert unfiltered.field_names == names

@@ -66,7 +66,13 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # 3. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
-            request_id = f"det-{priority}" if getattr(self.rollout_config, "full_determinism", False) else uuid4().hex
+            if getattr(self.rollout_config, "full_determinism", False):
+                request_id = f"det-{priority}"
+                # V1 siblings share a scheduling priority but need distinct request IDs.
+                if "session_id" in kwargs and self.rollout_config.scheduling_policy == "priority":
+                    request_id += f"-{kwargs['session_id']}"
+            else:
+                request_id = uuid4().hex
             output: TokenOutput = await self.server_manager.generate(
                 request_id=request_id,
                 prompt_ids=prompt_ids,

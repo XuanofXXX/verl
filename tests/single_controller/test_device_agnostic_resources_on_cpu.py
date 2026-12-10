@@ -129,3 +129,47 @@ def test_resource_pool_manager_matches_the_pool_it_creates(monkeypatch, colocati
     manager = ResourcePoolManager(resource_pool_spec={"pool": [4]}, mapping={}, max_colocate_count=3)
 
     assert manager.max_colocate_count == expected
+
+
+@pytest.mark.parametrize(
+    "hosts,needed,expected",
+    [
+        (["zw05-40", "zw04-34", "zw05-82", "zw04-1764"], 2, ["zw04-1764", "zw04-34"]),
+        (["zw04-1", "zw05-1", "zw05-2"], 2, ["zw05-1", "zw05-2"]),
+        (["zw03-1", "zw05-1", "zw05-2", "zw04-1"], 3, ["zw05-1", "zw05-2", "zw03-1"]),
+        (["unknown", "unknown", "zw05-1", "zw05-2"], 2, ["zw05-1", "zw05-2"]),
+        (["zw04-1", "unknown"], 2, ["zw04-1", "unknown"]),
+        ([None, None], 2, []),
+        (["zw04-1", "zw04-2"], 1, []),
+    ],
+)
+def test_site_preference_constrains_only_training_groups(monkeypatch, hosts, needed, expected):
+    from types import SimpleNamespace
+
+    from verl.single_controller.ray import base
+
+    platform = _FakePlatform("GPU")
+    platform.device_name = "cuda"
+    _use_platform(monkeypatch, platform)
+    nodes = {i: {"CPU": 24, "GPU": 8, **({f"verl_host:{host}": 1} if host else {})} for i, host in enumerate(hosts)}
+    # Neither a partly occupied GPU node nor a CPU-starved node can fit a full group.
+    nodes["busy"] = {"CPU": 24, "GPU": 7, "verl_host:aa-1": 1}
+    nodes["small"] = {"CPU": 23, "GPU": 8, "verl_host:aa-2": 1}
+    _stub_available_resources(monkeypatch, nodes)
+    monkeypatch.setattr(base, "placement_group", lambda **kw: SimpleNamespace(ready=lambda: None, **kw))
+    monkeypatch.setattr(base, "sort_placement_group_by_node_ip", lambda groups: groups)
+    monkeypatch.setattr(ray, "get", lambda refs: refs)
+    # Only request a separate rollout pool when the fixture has spare whole nodes.
+    pools = {"train": [8] * needed}
+    if len(hosts) >= needed + 2:
+        pools["rollout"] = [8, 8]
+    manager = ResourcePoolManager(pools, {}, same_site_pool="train")
+    manager.create_resource_pool()
+    for name in pools:
+        targets = expected if name == "train" else []
+        groups = manager.resource_pool_dict[name].get_placement_groups()
+        assert all(group.strategy == "STRICT_PACK" for group in groups)
+        assert [key for g in groups for key in g.bundles[0] if key.startswith("verl_host:")] == [
+            f"verl_host:{host}" for host in targets
+        ]
+        assert all(bundle == {"CPU": 3, "GPU": 1} for g in groups for bundle in g.bundles[1:])
