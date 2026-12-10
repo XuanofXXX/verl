@@ -600,6 +600,18 @@ class TestProcessValidationMetrics(unittest.TestCase):
         # For bootstrap with n=2, the majority vote could be either A or B
         # depending on the random sampling, so we don't check the exact value
 
+    def test_pass_at_k_uses_distinct_samples_and_requires_full_prompt_coverage(self):
+        data_sources = ["seen"] * 16 + ["unseen"] * 15
+        sample_uids = ["one_success"] * 8 + ["all_failures"] * 8 + ["full_group"] * 8 + ["short_group"] * 7
+        accuracies = [1] + [0] * 15 + [1] * 15
+
+        result = process_validation_metrics(data_sources, sample_uids, {"acc": accuracies}, pass_at_ks=[4, 8])
+
+        self.assertEqual(result["seen"]["acc"]["pass@4"], 0.25)
+        self.assertEqual(result["seen"]["acc"]["pass@8"], 0.5)
+        self.assertEqual(result["unseen"]["acc"]["pass@4"], 1.0)
+        self.assertNotIn("pass@8", result["unseen"]["acc"])
+
     def test_process_validation_metrics_counts_missing_sessions_as_incorrect(self):
         data_sources = ["source1", "source1"]
         sample_uids = ["prompt1", "prompt1"]

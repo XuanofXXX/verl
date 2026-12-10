@@ -56,7 +56,12 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     def __init__(self, config: DictConfig):
         train_batch_size = config.data.train_batch_size
         ppo_mini_batch_size = config.actor_rollout_ref.actor.ppo_mini_batch_size
-        parameter_sync_step = config.trainer.v1.separate_async.parameter_sync_step
+        separate_async = config.trainer.v1.separate_async
+        parameter_sync_step = separate_async.parameter_sync_step
+        # In bypass mode the rollout already supplies old_log_probs; keep streaming updates.
+        self.precompute_old_log_probs = separate_async.get("precompute_old_log_probs", False) and not (
+            (config.algorithm.get("rollout_correction") or {}).get("bypass_mode", False)
+        )
         assert train_batch_size == parameter_sync_step * ppo_mini_batch_size, (
             f"train_batch_size must equal parameter_sync_step * ppo_mini_batch_size in separate async "
             f"training, but got train_batch_size={train_batch_size}, "
@@ -81,6 +86,15 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         # exclusively by the standalone rollout pool (v0 fully-async semantics).
         # Read by PPOTrainer._setup() (triggered by init()).
         self._enable_hybrid_replicas = bool(config.actor_rollout_ref.get("hybrid_engine", True))
+
+        self.overlap_validation = separate_async.get("overlap_validation", False)
+        if self.overlap_validation and self._enable_hybrid_replicas:
+            raise ValueError("overlap_validation requires standalone rollout (actor_rollout_ref.hybrid_engine=False)")
+        if self.overlap_validation and (
+            config.actor_rollout_ref.rollout.name != "vllm"
+            or config.actor_rollout_ref.rollout.scheduling_policy != "priority"
+        ):
+            raise ValueError("overlap_validation requires vLLM priority scheduling to keep training rollouts first")
 
         super().__init__(config)
 
@@ -195,15 +209,16 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         """Version-aware old_log_probs computation for Decoupled PPO.
 
         In bypass mode, delegates to the base class (copies rollout_log_probs directly).
-        In Decoupled mode, uses save_model_to_cpu / restore_model_from_cpu to ensure
-        all mini-batches within a parameter_sync_step cycle use the same stable π_old.
+        Precomputed batches are scored before the first update. Interleaved updates
+        use save_model_to_cpu / restore_model_from_cpu to preserve the same stable π_old.
 
         - local_trigger_step == 0: Current weights are π_old → save to CPU, compute directly.
         - local_trigger_step >= 1: Save current weights → restore π_old → compute → restore current.
         """
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-        if bypass_recomputing_logprobs:
+        if self.precompute_old_log_probs or bypass_recomputing_logprobs:
+            # In precompute mode every old-policy forward precedes the first local update.
             return super()._compute_old_log_prob(batch, metrics)
 
         if self.local_trigger_step == 0:

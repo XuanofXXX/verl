@@ -132,6 +132,10 @@ class ALFWorldAgentLoop(AgentLoopBase):
             if len(mask) > budget:
                 raise RuntimeError("ALFWorld generation exceeded the response token budget")
             turn_extra = dict(output.extra_fields or {})
+            for key, reduce_version in (("min_global_steps", min), ("max_global_steps", max)):
+                version = turn_extra.pop(key, None)
+                if version is not None:
+                    extra_fields[key] = reduce_version(extra_fields.get(key, version), version)
             if sc_topk:
                 ids = turn_extra.pop("sc_topk_ids", None)
                 logps = turn_extra.pop("sc_topk_logprobs", None)

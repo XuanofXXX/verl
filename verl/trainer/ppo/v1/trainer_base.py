@@ -12,16 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import json
 import logging
 import math
 import os
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from functools import partial
+from pathlib import Path
 from pprint import pprint
 from typing import Any, Optional
 
@@ -63,6 +67,7 @@ from verl.trainer.ppo.metric_utils import (
     compute_moe_lb_metrics,
     compute_throughout_metrics,
     compute_timing_metrics,
+    compute_trajectory_staleness_metrics,
     compute_variance_proxy_metrics,
     get_metric_data_with_optional_routed_experts,
     process_validation_metrics,
@@ -119,12 +124,26 @@ def _count_tq_prompt_groups(partition_id: str = "train") -> int:
     return sum(1 for tag in data.get(partition_id, {}).values() if tag.get("is_prompt", False))
 
 
+@dataclasses.dataclass
+class _PendingValidation:
+    step: int
+    metrics: dict
+    expected_counts: dict = dataclasses.field(default_factory=dict)
+    batch_sizes: list[int] | None = None
+    submitted_at: float = 0.0
+
+
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
 
     Args:
         config: DictConfig from yaml config file.
     """
+
+    precompute_old_log_probs = False
+    overlap_validation = False
+    _next_batch_prefetched = False
+    _pending_validation: _PendingValidation | None = None
 
     def __init__(self, config: DictConfig):
         self.config = config
@@ -538,9 +557,13 @@ class PPOTrainer(ABC):
         last_val_metrics = None
         while current_epoch < self.config.trainer.total_epochs and self.global_steps <= self.total_training_steps:
             is_last_step = self.global_steps >= self.total_training_steps
+            another_step = (
+                not is_last_step and self.global_steps < self.steps_per_epoch * self.config.trainer.total_epochs
+            )
             metrics = {}
             self.timing_raw = {}
 
+            defer_validation = False
             # 1. perform rollout and actor/critic training
             with marked_timer("step", self.timing_raw):
                 self.on_step_begin()
@@ -548,6 +571,13 @@ class PPOTrainer(ABC):
                 self._start_profiling()
                 batch = self.step(metrics, self.timing_raw)
                 self._stop_profiling()
+
+                # Drain the previous policy before either snapshotting TQ or publishing new weights.
+                if self._pending_validation is not None and another_step:
+                    # Use the current dispatch version, even though this replaces next step's submission.
+                    self._submit_batch_to_rollout(self._next_train_batch(), behind_validation=True)
+                    self._next_batch_prefetched = True
+                self._finish_pending_validation()
 
                 # 2. save checkpoint
                 if self.config.trainer.save_freq > 0 and (
@@ -563,13 +593,17 @@ class PPOTrainer(ABC):
             if self.config.trainer.test_freq > 0 and (
                 is_last_step or self.global_steps % self.config.trainer.test_freq == 0
             ):
-                with marked_timer("testing", self.timing_raw, color="green"):
-                    self.on_validate_begin()
-                    val_metrics: dict = self._validate()
-                    self.on_validate_end()
-                    if is_last_step:
-                        last_val_metrics = val_metrics
-                metrics.update(val_metrics)
+                defer_validation = self.overlap_validation and another_step
+                if defer_validation:
+                    self._pending_validation = _PendingValidation(self.global_steps, metrics)
+                else:
+                    with marked_timer("testing", self.timing_raw, color="green"):
+                        self.on_validate_begin()
+                        val_metrics: dict = self._validate()
+                        self.on_validate_end()
+                        if is_last_step:
+                            last_val_metrics = val_metrics
+                    metrics.update(val_metrics)
 
             # 5. record metrics
             self._compute_metrics(batch, metrics, self.timing_raw, global_steps=self.global_steps, epoch=current_epoch)
@@ -589,7 +623,8 @@ class PPOTrainer(ABC):
                     flush=True,
                 )
                 metrics.update(gpu_util_metrics)
-            self._log_step_metrics(metrics)
+            if not defer_validation:
+                self._log_step_metrics(metrics)
             progress_bar.update(1)
             self.global_steps += 1
             SkipManager.set_step(self.global_steps)
@@ -632,10 +667,15 @@ class PPOTrainer(ABC):
         combined_keys: list = []
         combined_tags: list = []
         combined_partition_id = "train"
-        for trigger_idx in range(self.parameter_sync_step):
+        local_batches: Iterable[tuple[KVBatchMeta, dict]] = (
+            self._prepare_local_batch(i, timing_raw, sample_batch_size) for i in range(self.parameter_sync_step)
+        )
+        if self.precompute_old_log_probs:
+            # Old log probs and routing fields live in TransferQueue. Only retain batch metadata here.
+            local_batches = list(local_batches)
+        for trigger_idx, (batch, iter_metrics) in enumerate(local_batches):
             self.local_trigger_step = trigger_idx
-            iter_metrics: dict = {}
-            batch = self._step_once(iter_metrics, timing_raw, sample_batch_size)
+            batch = self._update_local_batch(batch, iter_metrics, timing_raw)
             sample_count = sum(not tag.get("is_padding", False) for tag in batch.tags)
             metrics_aggregator.add_step_metrics(iter_metrics, sample_count=sample_count)
             combined_keys.extend(batch.keys)
@@ -645,19 +685,30 @@ class PPOTrainer(ABC):
         metrics.update(metrics_aggregator.get_aggregated_metrics())
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
 
-    def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
-        """Run a single local update: sample one mini-batch and perform the full PPO pipeline once."""
+    def _prepare_local_batch(
+        self, trigger_idx: int, timing_raw: dict, sample_batch_size: int
+    ) -> tuple[KVBatchMeta, dict]:
+        """Sample one local batch and store its old-policy outputs under its batch keys."""
+        self.local_trigger_step = trigger_idx
+        metrics = {}
         # 1. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
+            sample_start = time.perf_counter()
             batch, off_policy_metrics = self.replay_buffer.sample(
                 global_steps=self.global_steps,
                 partition_id="train",
                 batch_size=sample_batch_size,
             )
+            sampled = time.perf_counter()
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             self.on_sample_end()
+
+        if self._pending_validation is not None and self._pending_validation.batch_sizes is None:
+            remaining = self.config.data.train_batch_size - (trigger_idx + 1) * sample_batch_size
+            if remaining == 0 or self.replay_buffer.get_sampleable_count(self.global_steps, "train") >= remaining:
+                self._start_pending_validation()
 
         # 2. [OPTIONAL] compute reward score with colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -667,10 +718,22 @@ class PPOTrainer(ABC):
         # 3. balance batch across data parallel groups
         batch = self._balance_batch(batch, metrics=metrics)
 
+        logger.info(
+            "[local_batch] step=%s trigger=%d target_groups=%d sample_s=%.4f after_sample_to_old_s=%.4f",
+            self.global_steps,
+            trigger_idx,
+            sample_batch_size,
+            sampled - sample_start,
+            time.perf_counter() - sampled,
+        )
+
         # 4. compute old_log_prob
         with marked_timer("old_log_prob", timing_raw, color="blue"):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
+        return batch, metrics
+
+    def _update_local_batch(self, batch: KVBatchMeta, metrics: dict, timing_raw: dict) -> KVBatchMeta:
         # 5. [OPTIONAL] compute ref_log_prob
         if self.use_reference_policy:
             with marked_timer("ref", timing_raw, color="olive"):
@@ -722,6 +785,8 @@ class PPOTrainer(ABC):
         gen_batch_size = self.config.data.get("gen_batch_size", None) or self.config.data.train_batch_size
         target_chunks = math.floor(num_warmup_batches * self.config.data.train_batch_size / gen_batch_size)
         target_prompts = target_chunks * gen_batch_size
+        if getattr(self, "_next_batch_prefetched", False):
+            target_prompts += self.config.data.train_batch_size
         missing_prompts = max(0, target_prompts - restored_prompts)
         if missing_prompts == 0:
             logger.info(
@@ -1002,6 +1067,7 @@ class PPOTrainer(ABC):
             if os.path.exists(tq_ckpt_path):
                 logger.info(f"Loading TransferQueue state from {tq_ckpt_path}")
                 tq.load_checkpoint(tq_ckpt_path)
+                self._next_batch_prefetched = (Path(tq_ckpt_path) / "next_batch_prefetched").is_file()
                 self._restored_tq_prompt_count = _count_tq_prompt_groups()
                 logger.info(f"Restored {self._restored_tq_prompt_count} training prompt groups from TransferQueue")
 
@@ -1105,6 +1171,10 @@ class PPOTrainer(ABC):
                 metadata={"global_steps": self.global_steps},
             )
 
+            # Keep the submission credit with the queue snapshot that contains those prompts.
+            if self._next_batch_prefetched:
+                (Path(local_global_step_folder) / "transfer_queue" / "next_batch_prefetched").touch()
+
         # write latest checkpointed iteration tracker for atomic resume
         actor_ckpt_cfg = self.config.actor_rollout_ref.actor.get("checkpoint", {})
         if actor_ckpt_cfg.get("async_save", False):
@@ -1126,23 +1196,8 @@ class PPOTrainer(ABC):
             trainer=self, global_step=self.global_steps, checkpoint_dir=local_global_step_folder, async_save=False
         )
 
-    def _validate(self) -> dict[str, float]:
-        # Lists to collect samples for the table
-        sample_uids = []
-        sample_inputs = []
-        sample_outputs = []
-        sample_gts = []
-        sample_scores = []
-        sample_turns = []
-        data_sources = []
-        reward_extra_infos_dict: dict[str, list] = defaultdict(list)
-        dump_all_inputs: list[str] = []
-        dump_all_outputs: list[str] = []
-        dump_all_keys: list[str] = []
-        session_to_sample_idx: dict[str, int] = {}
-        # To avoid failure sessions
-        expected_acc_counts: dict[tuple[str, str], int] = {}
-
+    def _submit_validation_batches(self, eval_step, expected_acc_counts, *, low_priority=False):
+        priority = 1 << 30
         for batch_dict in self.val_dataloader:
             # 1. put batch to agent loop manager
             batch_dict["uid"] = np.array(
@@ -1160,20 +1215,68 @@ class PPOTrainer(ABC):
                 expected_acc_counts[(str(data_source), str(uid))] = rollout_n
 
             batch = tu.get_tensordict(batch_dict)
-            tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
+            tu.assign_non_tensor_data(batch, "global_steps", eval_step)
             tu.assign_non_tensor_data(batch, "validate", True)
             # Register each prompt (GRPO group) in TransferQueue as a tag-only status marker.
             # global_steps is required by ReplayBuffer's metadata sync / staleness ordering.
-            tags = [
-                {"is_prompt": True, "status": "pending", "global_steps": self.global_steps} for _ in range(len(batch))
-            ]
+            tags = [{"is_prompt": True, "status": "pending", "global_steps": eval_step} for _ in range(len(batch))]
             tq.kv_batch_put(keys=list(batch["uid"]), partition_id="val", tags=tags)
+            if low_priority:
+                # vLLM serves smaller priority values first. Keep distinct priorities for deterministic request IDs.
+                tu.assign_non_tensor_stack(batch, "priority", list(range(priority, priority + batch_size)))
+                priority += batch_size
             self.agent_loop_manager.generate_sequences(batch)
+            yield batch_size
 
+    def _validate(self) -> dict[str, float]:
+        expected_counts = {}
+        batches = self._submit_validation_batches(self.global_steps, expected_counts)
+        # Lazy submission preserves the existing one-batch-at-a-time synchronous path.
+        return self._collect_validation(self.global_steps, batches, expected_counts)
+
+    def _start_pending_validation(self):
+        pending = self._pending_validation
+        pending.submitted_at = time.monotonic()
+        pending.batch_sizes = list(
+            self._submit_validation_batches(pending.step, pending.expected_counts, low_priority=True)
+        )
+
+    def _finish_pending_validation(self):
+        pending = self._pending_validation
+        if pending is None:
+            return
+        assert pending.batch_sizes is not None, "Validation must be dispatched by the final training mini-batch"
+        with marked_timer("testing_wait", self.timing_raw, color="green"):
+            pending.metrics.update(self._collect_validation(pending.step, pending.batch_sizes, pending.expected_counts))
+        pending.metrics["timing_s/testing_wall"] = time.monotonic() - pending.submitted_at
+        self._log_step_metrics(pending.metrics, step=pending.step)
+        self._pending_validation = None
+
+    def _collect_validation(self, eval_step, batch_sizes, expected_acc_counts) -> dict[str, float]:
+        # Lists to collect samples for the table
+        sample_uids = []
+        sample_inputs = []
+        sample_outputs = []
+        sample_gts = []
+        sample_scores = []
+        sample_turns = []
+        data_sources = []
+        reward_extra_infos_dict: dict[str, list] = defaultdict(list)
+        dump_all_inputs: list[str] = []
+        dump_all_outputs: list[str] = []
+        dump_all_keys: list[str] = []
+        session_to_sample_idx: dict[str, int] = {}
+
+        for batch_size in batch_sizes:
             # 2. sample batch from replay buffer: one prompt (GRPO group) per submitted row.
-            batch, _ = self.replay_buffer.sample(
-                global_steps=self.global_steps, partition_id="val", batch_size=len(batch)
-            )
+            batch, _ = self.replay_buffer.sample(global_steps=eval_step, partition_id="val", batch_size=batch_size)
+
+            if eval_step != self.global_steps:
+                for key, tag in zip(batch.keys, batch.tags, strict=True):
+                    for name in ("min_global_steps", "max_global_steps"):
+                        version = tag.get(name)
+                        if version is not None and version != eval_step:
+                            raise RuntimeError(f"Validation step {eval_step}: {key} has {name}={version}")
 
             # 3. [OPTIONAL] compute reward score with colocated reward model
             if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -1257,7 +1360,9 @@ class PPOTrainer(ABC):
             kv_clear_storage_first(keys=batch.keys, partition_id=batch.partition_id)
 
         # logger to wandb
-        self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
+        self._maybe_log_val_generations(
+            inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores, step=eval_step
+        )
 
         # dump to local dir
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
@@ -1290,6 +1395,7 @@ class PPOTrainer(ABC):
                 }
                 | {"uid": dump_all_keys},
                 dump_path=val_data_dir,
+                step=eval_step,
             )
 
         return self._val_metrics_update(
@@ -1300,7 +1406,7 @@ class PPOTrainer(ABC):
             expected_acc_counts=expected_acc_counts,
         )
 
-    def _maybe_log_val_generations(self, inputs, outputs, scores):
+    def _maybe_log_val_generations(self, inputs, outputs, scores, step):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""
         generations_to_log = self.config.trainer.log_val_generations
         if generations_to_log == 0:
@@ -1318,7 +1424,7 @@ class PPOTrainer(ABC):
         samples = samples[:generations_to_log]
 
         # Log to each configured logger
-        self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
+        self.validation_generations_logger.log(self.config.trainer.logger, samples, step)
 
     @staticmethod
     def _write_generations(inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, global_steps):
@@ -1357,9 +1463,9 @@ class PPOTrainer(ABC):
 
         print(f"Dumped generations to {filename}")
 
-    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path):
+    def _dump_generations(self, inputs, outputs, gts, scores, reward_extra_infos_dict, dump_path, step=None):
         """Dump rollout/validation samples as JSONL asynchronously."""
-        global_steps = self.global_steps
+        global_steps = self.global_steps if step is None else step
         future = self._dump_executor.submit(
             self._write_generations,
             inputs,
@@ -1457,6 +1563,7 @@ class PPOTrainer(ABC):
             sample_uids,
             reward_extra_infos_dict,
             expected_acc_counts=expected_acc_counts,
+            pass_at_ks=self.config.trainer.get("validation_pass_at_ks", ()),
         )
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
@@ -1464,10 +1571,9 @@ class PPOTrainer(ABC):
             for var_name, metric2val in var2metric2val.items():
                 n_max = max([int(name.split("@")[-1].split("/")[0]) for name in metric2val.keys()])
                 for metric_name, metric_val in metric2val.items():
-                    if (
-                        (var_name == core_var)
-                        and any(metric_name.startswith(pfx) for pfx in ["mean", "maj", "best"])
-                        and (f"@{n_max}" in metric_name)
+                    if var_name == core_var and (
+                        metric_name.startswith("pass@")
+                        or (metric_name.startswith(("mean", "maj", "best")) and f"@{n_max}" in metric_name)
                     ):
                         metric_sec = "val-core"
                     else:
@@ -1598,7 +1704,7 @@ class PPOTrainer(ABC):
         tu.assign_non_tensor_data(batch, "global_steps", self.global_steps)
         return batch
 
-    def _submit_batch_to_rollout(self, batch: TensorDict) -> int:
+    def _submit_batch_to_rollout(self, batch: TensorDict, *, behind_validation: bool = False) -> int:
         """Register prompts in TransferQueue and dispatch them for generation."""
         tags = [{"is_prompt": True, "status": "pending", "global_steps": self.global_steps} for _ in range(len(batch))]
         if self.trainer_mode != "sync":
@@ -1613,6 +1719,11 @@ class PPOTrainer(ABC):
         else:
             tq.kv_batch_put(keys=list(batch["uid"]), partition_id="train", tags=tags)
 
+        if behind_validation:
+            # Dispatch-only priority. Restarts reissue these as ordinary training prompts.
+            # Keep IDs distinct across outstanding batches even with deterministic request IDs.
+            start = (3 << 29) + self.global_steps * self.config.data.train_batch_size
+            tu.assign_non_tensor_stack(batch, "priority", list(range(start, start + len(batch))))
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
 
@@ -1628,7 +1739,10 @@ class PPOTrainer(ABC):
         self._submit_batch_to_rollout(batch)
 
     def prepare_step(self) -> dict:
-        self._add_batch_to_generate()
+        if self._next_batch_prefetched:
+            self._next_batch_prefetched = False
+        else:
+            self._add_batch_to_generate()
         return {}
 
     def _compute_reward_colocate(self, batch: KVBatchMeta, metrics: dict | None = None) -> KVBatchMeta:
@@ -2313,34 +2427,8 @@ class PPOTrainer(ABC):
         # see compute_spec_decode_metrics in verl/trainer/ppo/ray_trainer.py).
         metrics.update(compute_spec_decode_metrics(spec_drafts, spec_accepts, spec_verifies, non_padding_mask))
 
-        # 5. off-policy staleness metrics
-        #   global_steps is the model weight version (one update_weights per global_step), and
-        #   min/max_global_steps are the versions a trajectory was generated across, so all quantities
-        #   below are already in model-version units.
-        #   - trajectory_spans: how many distinct model versions a single trajectory was
-        #     generated across (1 == fully generated on a single version). This captures the
-        #     within-trajectory policy inconsistency caused by partial rollout / continuation.
-        #   - trajectory_staleness: how many model versions the trajectory lags behind the
-        #     *current* policy. A trajectory spans versions [min_global_steps, max_global_steps],
-        #     so the lag is a range: the freshest weights used give the lower bound
-        #     (global_steps - max_global_steps) and the oldest weights the worst case
-        #     (global_steps - min_global_steps). We log the lower bound as the primary metric.
-        trajectory_spans = max_global_steps - min_global_steps + 1
-        trajectory_staleness = (global_steps - 1) - max_global_steps
-        trajectory_staleness_worst = (global_steps - 1) - min_global_steps
-        metrics.update(
-            {
-                "training/off_policy/trajectory_spans/mean": trajectory_spans.mean(),
-                "training/off_policy/trajectory_spans/max": trajectory_spans.max(),
-                "training/off_policy/trajectory_spans/min": trajectory_spans.min(),
-                "training/off_policy/trajectory_staleness/mean": trajectory_staleness.mean(),
-                "training/off_policy/trajectory_staleness/max": trajectory_staleness.max(),
-                "training/off_policy/trajectory_staleness/min": trajectory_staleness.min(),
-                "training/off_policy/trajectory_staleness_worst/mean": trajectory_staleness_worst.mean(),
-                "training/off_policy/trajectory_staleness_worst/max": trajectory_staleness_worst.max(),
-                "training/off_policy/trajectory_staleness_worst/min": trajectory_staleness_worst.min(),
-            }
-        )
+        # Weight version used by this training step is global_steps - 1.
+        metrics.update(compute_trajectory_staleness_metrics(min_global_steps, max_global_steps, global_steps - 1))
 
 
 TRAINER_REGISTRY: dict[str, type[PPOTrainer]] = {}

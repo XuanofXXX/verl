@@ -221,6 +221,11 @@ class MetricsAggregator:
                 # End-of-sync-cycle snapshot, not a per-micro-step quantity to average.
                 "dynamic_resource/mq_size",
             ],
+            "weighted_avg": [
+                "training/off_policy/trajectory_spans/mean",
+                "training/off_policy/trajectory_staleness/mean",
+                "training/off_policy/trajectory_staleness_worst/mean",
+            ],
             "sum": [
                 # Raw numerator/denominator seconds for dynamic_resource/train_resource_utilization.
                 # Summed across all micro-steps in a sync cycle; the ratio itself is computed once

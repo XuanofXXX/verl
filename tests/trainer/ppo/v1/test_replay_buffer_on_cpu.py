@@ -1451,3 +1451,43 @@ def test_v1_eviction_preserves_concurrent_rollout(tq_init, partition_id, monkeyp
         assert rb._dapo_filtered_keys(partition_id)[0] == set()
     finally:
         _clear_partition(partition_id)
+
+
+def test_math_curriculum_sees_evicted_and_post_cap_groups(tq_init, partition_id):
+    from verl.trainer.ppo.v1.math_curriculum import MathCurriculum
+
+    rb = _make_rb(
+        trainer_mode="separate_async",
+        filter_groups_metric="reward",
+        refill_fn=lambda n: None,
+        max_filtered_prompts_per_step=1,
+    )
+    loader = MathCurriculum([{"raw_prompt": [str(i)]} for i in range(4)], n=2, seed=1)
+    rb.math_curriculum = loader
+    uids = [next(loader)["uid"][0] for _ in range(4)]
+
+    def finish(specs):
+        producer = RolloutProducer(partition_id, specs)
+        producer.start()
+        producer.join_and_check()
+        rb._sync_metadata_from_transfer_queue()
+        reasons = rb._terminal_eviction_reasons(1, partition_id)
+        return rb._evict_terminal_groups(1, partition_id, reasons)[0]
+
+    assert finish([PromptSpec(uids[0], "finished", 2, rewards=[1, 1], canonical_rewards=[1, 1])]) == {uids[0]}
+    assert (
+        finish(
+            [
+                PromptSpec(uids[1], "finished", 2, rewards=[1, 1], canonical_rewards=[1, 0.5]),
+                PromptSpec(uids[2], "finished", 2, rewards=[0, 1], canonical_rewards=[-1, 1]),
+                PromptSpec(uids[3], "finished", 2, rewards=[0, 0], canonical_rewards=[-1, -1]),
+            ]
+        )
+        == set()
+    )
+    rb._terminal_eviction_reasons(1, partition_id)
+    assert not loader.pending
+    metrics = loader.step_metrics()
+    for category in loader.keep:
+        assert metrics["training/curriculum/observed_" + category] == 1
+    assert metrics["training/curriculum/variable_reward_fraction"] == 0.5

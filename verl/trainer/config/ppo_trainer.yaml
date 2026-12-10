@@ -274,6 +274,11 @@ trainer:
       # Frequency of parameter synchronization between trainer and rollout
       parameter_sync_step: 4
 
+      # Experimental: score each local batch at cycle-start actor weights before any local update.
+      precompute_old_log_probs: false
+      # Generate validation on the previous rollout weights during the next actor step.
+      overlap_validation: false
+
       # Lend idle hybrid trainer GPUs to rollout
       hybrid_rollout:
 

@@ -27,7 +27,7 @@ from verl.utils.transferqueue_cleanup import kv_clear_storage_first
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS", "60"))
+VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS = int(os.getenv("VERL_REPLAY_BUFFER_DEBUG_INTERVAL_SECONDS", "30"))
 
 DAPO_FILTERED_REWARD_COUNTS_KEY = "_dapo_filtered_reward_counts"
 FILTER_GROUPS_REWARD_METRIC = "reward"
@@ -456,6 +456,21 @@ class ReplayBuffer:
                 tags.append(tag)
         return KVBatchMeta(partition_id=partition_id, keys=keys, tags=tags)
 
+    def _running_group_progress(self, partition_id: str) -> dict[int, int]:
+        # A session can publish multiple outputs. Count distinct sessions per
+        # running prompt from the existing snapshot, including groups with none.
+        sessions: dict[str, set[str]] = defaultdict(set)
+        running = self.running_keys[partition_id]
+        for key in self.partitions[partition_id]:
+            parts = key.rsplit("_", 2)
+            if len(parts) != 3:
+                continue
+            uid, session, _ = parts
+            if uid in running:
+                sessions[uid].add(session)
+        counts = Counter(len(sessions[uid]) for uid in running)
+        return dict(sorted(counts.items()))
+
     def _wait_for_next_poll(self, partition_id: str, last_debug_time: float) -> float:
         time.sleep(self.poll_interval)
         now = time.time()
@@ -464,7 +479,9 @@ class ReplayBuffer:
                 f"pending: {len(self.pending_keys[partition_id])}, "
                 f"running: {len(self.running_keys[partition_id])}, "
                 f"finished: {len(self.finished_keys[partition_id])}, "
-                f"failure: {len(self.failure_keys[partition_id])}"
+                f"failure: {len(self.failure_keys[partition_id])}, "
+                f"partition: {partition_id}, running groups by completed sessions: "
+                f"{self._running_group_progress(partition_id)}"
             )
             return now
         return last_debug_time

@@ -270,6 +270,34 @@ Validation shares the same AgentLoop and rollout server pool with unfinished tra
 
 In `separate_async`, validation makes hybrid replicas available for rollout if they are currently in trainer mode.
 
+### Overlap validation with the next Actor step
+
+For standalone vLLM rollout with priority scheduling, set
+`trainer.v1.separate_async.overlap_validation=true`. The Qwen3.5 math
+entry point enables this by default when hybrid switching is off. Set
+`OVERLAP_VALIDATION=false` in that script's environment for a synchronous comparison.
+
+After publishing weights for an evaluation step, the trainer starts the next
+step normally. At each local training batch it checks whether enough eligible
+prompt groups remain for that step. Once covered, it submits the validation
+batches with lower scheduling priority and continues the Actor updates.
+After the Actor finishes, if another step remains, the trainer submits that
+step's training batch at lower priority than validation before collecting
+results. This lets vLLM fill spare slots as validation drains. These prompts
+can start under the previous weights and retain their actual generation
+versions. The next step skips its usual submission, including after recovery
+from a checkpoint containing the prefetched batch.
+
+The next checkpoint and weight sync wait for all validation groups. Initial
+and final validation still run synchronously.
+
+Scores and validation JSONL use the evaluated weight step. Its training and
+validation metrics are logged together when the results arrive.
+`timing_s/testing_wall` measures time from validation submission through
+collection. On the following step, `timing_s/testing_wait` measures the time
+spent waiting for and collecting those results after the Actor finishes.
+Compare elapsed time across complete evaluation intervals when measuring throughput.
+
 ## Benchmark
 
 ### V1 trainer all modes

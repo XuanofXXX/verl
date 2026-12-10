@@ -350,7 +350,9 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         assert not self.hybrid_engine
         assert self.config.data.train_batch_size == 0, "train_batch_size must be zero"
         assert self.config.data.gen_batch_size == 1, "gen_batch_size must be one"
-        assert self.config.async_training.staleness_threshold >= 0, "staleness_threshold must larger than 0"
+        self.staleness_threshold: float = config.async_training.staleness_threshold
+        if self.staleness_threshold != -1 and not 0 <= self.staleness_threshold < float("inf"):
+            raise ValueError("staleness_threshold must be -1 or finite and non-negative")
         assert self.config.async_training.trigger_parameter_sync_step >= 1, (
             "trigger_parameter_sync_step must larger or equal than 1"
         )
@@ -406,7 +408,6 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         if self.config.rollout.total_rollout_steps is not None:
             self.total_rollout_steps = min(self.config.rollout.total_rollout_steps, self.total_rollout_steps)
         print(f"[FullyAsyncRollouter] Total rollout steps: {self.total_rollout_steps}")
-        self.total_train_steps = None
 
         # Rollouter parameter configuration
         self.message_queue_client = None
@@ -418,7 +419,6 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self._hybrid_worker_group = None
 
         # Config
-        self.staleness_threshold: float = config.async_training.get("staleness_threshold", 1)
         # required_samples use ppo_mini_batch_size*require_batches as the minimum number of samples.
         self.require_batches = config.async_training.require_batches
         self.required_samples = config.actor_rollout_ref.actor.ppo_mini_batch_size * self.require_batches
@@ -490,27 +490,26 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
     async def set_max_required_samples(self):
         async with self.lock:
-            self.max_required_samples = int(
-                self.required_samples
-                * (self.staleness_threshold + 1)
-                * self.config.async_training.trigger_parameter_sync_step
-            )
-            self.total_train_steps = int(
-                self.total_rollout_steps
-                / (self.required_samples * self.config.async_training.trigger_parameter_sync_step)
-            )
-
             self.max_concurrent_samples = (
                 self.llm_server_manager.get_active_server_count() * self.concurrent_samples_per_replica
             )
-            self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_required_samples)
-            self.max_queue_size = self.max_required_samples
+            if self.staleness_threshold == -1:
+                # Keep room for the full rollout budget and its end-of-stream marker.
+                self.max_queue_size = self.total_rollout_steps + 1
+            else:
+                self.max_required_samples = int(
+                    self.required_samples
+                    * (self.staleness_threshold + 1)
+                    * self.config.async_training.trigger_parameter_sync_step
+                )
+                self.max_queue_size = self.max_required_samples
+                self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_required_samples)
 
             print(
                 f"[FullyAsyncRollouter] required_samples : {self.required_samples} "
                 f"max_required_samples: {self.max_required_samples} "
                 f"max_queue_size: {self.max_queue_size} "
-                f"total_train_steps: {self.total_train_steps} "
+                f"total_optimizer_steps: {self.get_total_optimizer_steps()} "
                 f"total_rollout_steps: {self.total_rollout_steps} "
                 f"max_concurrent_samples: {self.max_concurrent_samples} "
             )
@@ -530,8 +529,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
     def get_max_queue_size(self):
         return self.max_queue_size
 
-    def get_total_train_steps(self):
-        return self.total_train_steps
+    def get_total_optimizer_steps(self) -> int:
+        return self.total_rollout_steps // self.required_samples
 
     def _compute_rollout_resource_utilization(self) -> float:
         """Estimate rollout-resource utilization over the just-finished rollouter step
@@ -1096,9 +1095,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
         try:
             # Run build and monitoring tasks concurrently
-            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
-        except Exception as e:
-            print(f"[FullyAsyncRollouter] Asynchronous task execution error: {e}")
+            await asyncio.gather(generation_task, monitor_task)
         finally:
             if not generation_task.done():
                 generation_task.cancel()
@@ -1152,7 +1149,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
             return True
 
-        if self.staleness_samples >= self.max_required_samples:
+        if self.max_required_samples is not None and self.staleness_samples >= self.max_required_samples:
             if not self.paused:
                 print(
                     "[FullyAsyncRollouter][ShouldPause] "
@@ -1176,7 +1173,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "count/staleness_samples": self.staleness_samples,
             "count/dropped_stale_samples": self.dropped_stale_samples,
             # static stats
-            "static/max_required_samples": self.max_required_samples,
+            "static/max_required_samples": -1 if self.max_required_samples is None else self.max_required_samples,
             "static/required_samples": self.required_samples,
             "static/staleness_threshold": self.staleness_threshold,
             "static/max_queue_size": self.max_queue_size,
@@ -1281,14 +1278,16 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         would incorrectly apply the OLD capacity to the time span between this change and the next
         active_tasks change.
         """
-        if self.max_required_samples is None:
+        if self.max_concurrent_samples is None:
             return
-        new_val = len(self.llm_server_manager.get_replicas()) * self.concurrent_samples_per_replica
-        new_val = min(new_val, self.max_required_samples)
+        active_replicas = len(self.llm_server_manager.get_replicas())
+        new_val = active_replicas * self.concurrent_samples_per_replica
+        if self.max_required_samples is not None:
+            new_val = min(new_val, self.max_required_samples)
         print(
             f"[FullyAsyncRollouter] max_concurrent_samples updated: "
             f"{self.max_concurrent_samples} -> {new_val} "
-            f"(active_replicas={len(self.llm_server_manager.get_replicas())})"
+            f"(active_replicas={active_replicas})"
         )
         self.max_concurrent_samples = new_val
         self._record_active_count()

@@ -26,7 +26,7 @@ from omegaconf import OmegaConf
 from tensordict import TensorDict
 
 from verl import DataProto
-from verl.trainer.ppo.metric_utils import compute_data_metrics
+from verl.trainer.ppo.metric_utils import compute_data_metrics, compute_trajectory_staleness_metrics
 
 
 class MetricData(dict):
@@ -34,15 +34,21 @@ class MetricData(dict):
         return TensorDict({key: value.to_padded_tensor(0) for key, value in self.items()}, batch_size=[7])
 
 
+@pytest.mark.parametrize("step", [1, 5])
 @pytest.mark.parametrize("source", ["rollout", "colocated", "missing", "partial"])
-def test_v1_prompt_metrics_fetch_and_padding(source):
+def test_v1_prompt_metrics_fetch_and_padding(source, step):
     # Execute the production method AST, mocking only external services and
     # unrelated metrics. This catches omissions in the V1 field plumbing.
     path = Path(__file__).resolve().parents[4] / "verl/trainer/ppo/v1/trainer_base.py"
     tree = ast.parse(path.read_text())
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "PPOTrainer")
     method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_compute_metrics")
-    namespace = {"np": np, "DataProto": DataProto, "KVBatchMeta": object}
+    namespace = {
+        "np": np,
+        "DataProto": DataProto,
+        "KVBatchMeta": object,
+        "compute_trajectory_staleness_metrics": compute_trajectory_staleness_metrics,
+    }
     for name in (
         "compute_moe_lb_metrics",
         "compute_timing_metrics",
@@ -100,10 +106,14 @@ def test_v1_prompt_metrics_fetch_and_padding(source):
     batch = SimpleNamespace(
         keys=list(map(str, range(7))),
         partition_id="train",
-        tags=[{"is_padding": i == 6, "min_global_steps": 0, "max_global_steps": 0} for i in range(7)],
+        tags=[
+            {"is_padding": i == 6, "min_global_steps": -99 if i == 6 else 0, "max_global_steps": 0} for i in range(7)
+        ],
     )
     metrics = {}
-    namespace["_compute_metrics"](trainer, batch, metrics, {}, 1, 0)
+    namespace["_compute_metrics"](trainer, batch, metrics, {}, step, 0)
+    assert metrics["training/off_policy/trajectory_staleness_worst/max"] == step - 1
+    assert metrics["training/off_policy/trajectory_spans/max"] == 1
     if source in ("rollout", "partial"):
         assert metrics["training/terminal_turns/max"] == 64
         assert metrics["training/terminal_turns/min"] == (4 if source == "partial" else 2)

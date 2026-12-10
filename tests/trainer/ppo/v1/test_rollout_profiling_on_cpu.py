@@ -206,7 +206,10 @@ def test_rollout_stops_before_the_first_training_stage():
     calls.attach_mock(manager.start_profile, "rollout_start")
     calls.attach_mock(manager.stop_profile, "rollout_stop")
 
-    batch = SimpleNamespace(extra_info={})
+    batch = SimpleNamespace(extra_info={}, keys=["sample"], tags=[{}], partition_id="train")
+    trainer.parameter_sync_step = 1
+    trainer.config.data = {"train_batch_size": 1}
+    trainer.prepare_step = MagicMock(return_value={})
     trainer.config.actor_rollout_ref = OmegaConf.create({"rollout": {"temperature": 1.0}})
     trainer.config.trainer = OmegaConf.create({"critic_warmup": 0})
     trainer.replay_buffer = MagicMock()
@@ -219,7 +222,7 @@ def test_rollout_stops_before_the_first_training_stage():
         calls.attach_mock(stage, name.removeprefix("_"))
 
     trainer._start_profiling()
-    trainer._step_once({}, {}, sample_batch_size=1)
+    trainer.step({}, {})
 
     assert [item[0] for item in calls.mock_calls] == [
         "rollout_start",

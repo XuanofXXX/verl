@@ -929,6 +929,8 @@ trainer:
     separate_async:
       num_warmup_batches: 1
       parameter_sync_step: 4
+      precompute_old_log_probs: false
+      overlap_validation: false
       hybrid_rollout:
         _target_: verl.trainer.config.HybridRolloutSwitchConfig
         enable_switch: false

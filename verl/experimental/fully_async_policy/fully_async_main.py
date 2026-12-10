@@ -74,37 +74,41 @@ class FullyAsyncTaskRunner:
         self.components["role_worker_mapping"] = role_worker_mapping
         self.components["ray_worker_group_cls"] = ray_worker_group_cls
 
-        print("[ASYNC MAIN] Creating FullyAsyncTrainer first (needed for hybrid worker group injection)...")
-        self._create_trainer(config)
+        print("[ASYNC MAIN] Creating FullyAsyncRollouter and loading its datasets...")
+        self._create_rollouter(config)
+        rollouter = self.components["rollouter"]
+
+        # The optimizer needs its schedule before model initialization. Rollouter workers
+        # can only start after the trainer worker group is available for hybrid replicas.
+        total_optimizer_steps = ray.get(rollouter.get_total_optimizer_steps.remote())
+        self._create_trainer(config, total_optimizer_steps)
 
         print("[ASYNC MAIN] Injecting trainer's worker group into rollouter for hybrid replicas...")
         self._setup_hybrid_worker_group(config)
 
-        print("[ASYNC MAIN] Creating FullyAsyncRollouter...")
-        self._create_rollouter(config)
+        if "hybrid_worker_group" in self.components:
+            ray.get(rollouter.set_hybrid_worker_group.remote(self.components["hybrid_worker_group"]))
+            print("[ASYNC MAIN] Hybrid worker group injected into rollouter")
+        ray.get(rollouter.init_workers.remote())
+        ray.get(rollouter.set_max_required_samples.remote())
 
         print("[ASYNC MAIN] Setting up rollouter reference on trainer")
-        ray.get(self.components["trainer"].set_rollouter.remote(self.components["rollouter"]))
-
-        # sync total_train_steps between rollouter and trainer
-        total_train_steps = ray.get(self.components["rollouter"].get_total_train_steps.remote())
-        print(f"total_train_steps {total_train_steps}")
-        ray.get(self.components["trainer"].set_total_train_steps.remote(total_train_steps))
+        ray.get(self.components["trainer"].set_rollouter.remote(rollouter))
 
         # max_queue_size
-        max_queue_size = ray.get(self.components["rollouter"].get_max_queue_size.remote())
+        max_queue_size = ray.get(rollouter.get_max_queue_size.remote())
         print(f"[ASYNC MAIN] Creating MessageQueue... max_queue_size {max_queue_size}")
         message_queue = MessageQueue.remote(config, max_queue_size)
         message_queue_client = MessageQueueClient(message_queue)
         self.components["message_queue"] = message_queue
         self.components["message_queue_client"] = message_queue_client
 
-        ray.get(self.components["rollouter"].set_message_queue_client.remote(self.components["message_queue_client"]))
+        ray.get(rollouter.set_message_queue_client.remote(message_queue_client))
         ray.get(self.components["trainer"].set_message_queue_client.remote(self.components["message_queue_client"]))
 
         # param_version resume from ckpt or default 0
         ray.get(self.components["trainer"].load_checkpoint.remote())
-        ray.get(self.components["rollouter"].load_checkpoint.remote())
+        ray.get(rollouter.load_checkpoint.remote())
 
         print("[ASYNC MAIN] Param sync before fit..")
         ray.get(self.components["trainer"]._fit_update_weights.remote())
@@ -116,26 +120,14 @@ class FullyAsyncTaskRunner:
 
     def _create_rollouter(self, config) -> None:
         print("[ASYNC MAIN] Starting create rollouter...")
-        rollouter = FullyAsyncRollouter.remote(
+        self.components["rollouter"] = FullyAsyncRollouter.remote(
             config=config,
             tokenizer=self.components["tokenizer"],
             processor=self.components["processor"],
             device_name=config.trainer.device,
         )
 
-        # set_hybrid_worker_group must be called BEFORE init_workers() so that
-        # _init_async_rollout_manager can pass the hybrid WG to ALM.create().
-        if "hybrid_worker_group" in self.components:
-            ray.get(rollouter.set_hybrid_worker_group.remote(self.components["hybrid_worker_group"]))
-            print("[ASYNC MAIN] Hybrid worker group injected into rollouter")
-
-        ray.get(rollouter.init_workers.remote())
-        ray.get(rollouter.set_max_required_samples.remote())
-
-        self.components["rollouter"] = rollouter
-        print("[ASYNC MAIN] Rollouter created and initialized successfully")
-
-    def _create_trainer(self, config) -> None:
+    def _create_trainer(self, config, total_optimizer_steps: int) -> None:
         print("[ASYNC MAIN] Starting create trainer...")
         trainer_role_mapping = {
             role: worker_cls
@@ -148,6 +140,7 @@ class FullyAsyncTaskRunner:
             tokenizer=self.components["tokenizer"],
             role_worker_mapping=trainer_role_mapping,
             resource_pool_manager=create_resource_pool_manager(config, roles=list(trainer_role_mapping.keys())),
+            total_optimizer_steps=total_optimizer_steps,
             ray_worker_group_cls=self.components["ray_worker_group_cls"],
             device_name=config.trainer.device,
         )

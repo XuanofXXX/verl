@@ -19,6 +19,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl.trainer.ppo.checkpoint_callback import CheckpointCallback
+from verl.trainer.ppo.v1 import trainer_base
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
 
@@ -111,3 +112,30 @@ def test_callback_exception_propagates(tmp_path):
 
     with pytest.raises(RuntimeError, match="callback failed"):
         trainer._save_checkpoint()
+
+
+@pytest.mark.parametrize("prefetched", [False, True])
+def test_resume_consumes_prefetched_batch_once(tmp_path, monkeypatch, prefetched):
+    monkeypatch.setattr(trainer_base.tq, "save_checkpoint", lambda path, metadata: os.makedirs(path))
+    monkeypatch.setattr(trainer_base.tq, "load_checkpoint", MagicMock())
+    monkeypatch.setattr(trainer_base, "_count_tq_prompt_groups", lambda: 8 if prefetched else 4)
+    trainer = _make_trainer(tmp_path, [])
+    trainer.trainer_mode = "separate_async"
+    trainer._next_batch_prefetched = prefetched
+    trainer._save_checkpoint()
+
+    resumed = _make_trainer(tmp_path, [])
+    resumed.trainer_mode = "separate_async"
+    resumed.config.trainer.resume_mode = "resume_path"
+    resumed.config.trainer.resume_from_path = str(tmp_path / "global_step_3")
+    resumed.config.data = {"train_batch_size": 4}
+    resumed.config.skip = {"rollout_tq": {"enable": False}}
+    resumed._load_checkpoint()
+    resumed._add_prompts_to_generate = MagicMock()
+    resumed._add_async_warmup_batches(1)
+    resumed._add_prompts_to_generate.assert_not_called()
+    resumed._add_batch_to_generate = MagicMock()
+    resumed.prepare_step()
+    assert resumed._add_batch_to_generate.call_count == int(not prefetched)
+    resumed.prepare_step()
+    assert resumed._add_batch_to_generate.call_count == 1 + int(not prefetched)

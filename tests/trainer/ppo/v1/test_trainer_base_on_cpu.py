@@ -187,3 +187,29 @@ def test_builtin_filter_groups_warns_when_total_generation_limit_is_configured()
         "to bound concurrent Sync DAPO generation.",
         10,
     )
+
+
+def test_math_curriculum_dispatch_uses_tracked_uids_and_skips_mastered():
+    trainer = _trainer_with_filter_groups({"enable": True, "metric": "reward"}, trainer_mode="separate_async")
+    trainer.config.trainer.v1.sampler.sampler_kwargs.math_curriculum = {}
+    trainer.config.data.update(
+        dict(
+            train_files=[], val_files=[], train_batch_size=2, dataloader_num_workers=0, val_batch_size=1, shuffle=False
+        )
+    )
+    trainer.config.actor_rollout_ref = {"rollout": {"n": 2}}
+    trainer.config.trainer.total_epochs = 3
+    trainer.config.trainer.total_training_steps = 3
+    trainer.parameter_sync_step = trainer.global_steps = 1
+    trainer.tokenizer = trainer.processor = None
+    trainer.replay_buffer = trainer._build_replay_buffer()
+    rows = [{"raw_prompt": [{"role": "user", "content": str(i)}], "index": str(i)} for i in range(2)]
+    with patch("verl.trainer.ppo.v1.trainer_base.create_rl_dataset", side_effect=[rows, rows]):
+        trainer._init_dataloader()
+    batch = trainer._next_train_batch(2)
+    first, second = list(batch["uid"])
+    loader = trainer.replay_buffer.math_curriculum
+    loader.observe(first, [1, 1], [1, 1])
+    loader.observe(second, [1, -1], [1, 0])
+    assert list(trainer._next_train_batch(2)["index"]) == ["1", "1"]
+    assert len(loader.pending) == 2

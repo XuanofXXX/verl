@@ -23,6 +23,7 @@ from typing import Any
 import ray
 import torch
 import transfer_queue as tq
+from omegaconf import OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 
 from verl.experimental.agent_loop import (
@@ -205,6 +206,12 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             ).squeeze(0)
 
             keys.append(f"{uid}_{session_id}_{i}")
+            if validate and OmegaConf.select(
+                self.config, "trainer.v1.separate_async.overlap_validation", default=False
+            ):
+                # Validation consumes text and rewards. Avoid materializing or queueing
+                # large per-token routes alongside the next step's training batches.
+                output.routed_experts = None
             field = output.as_dict()
             field.update(kwargs)
 

@@ -34,6 +34,7 @@ from verl.experimental.fully_async_policy.message_queue import MessageQueueClien
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.trainer.ppo import core_algos
+from verl.trainer.ppo.metric_utils import compute_trajectory_staleness_metrics
 from verl.trainer.ppo.ray_trainer import ResourcePoolManager
 from verl.trainer.ppo.utils import Role, WorkerType, need_critic, need_reference_policy, need_reward_model
 from verl.utils.checkpoint.checkpoint_manager import find_latest_ckpt_path, should_save_ckpt_esi
@@ -63,6 +64,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         tokenizer,
         role_worker_mapping: dict[Role, WorkerType],
         resource_pool_manager: ResourcePoolManager,
+        total_optimizer_steps: int,
         ray_worker_group_cls: RayWorkerGroup = RayWorkerGroup,
         device_name=None,
     ):
@@ -71,6 +73,14 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # Store the tokenizer for text processing
         self.tokenizer = tokenizer
         self.config = config
+        self.trigger_parameter_sync_step = config.async_training.trigger_parameter_sync_step
+        self.total_train_steps = total_optimizer_steps // self.trigger_parameter_sync_step
+        # Megatron requires a positive scheduler horizon even when no full batch is available.
+        for path in ("actor_rollout_ref.actor.optim", "critic.optim"):
+            optim = OmegaConf.select(config, path)
+            if optim is not None and (optim.get("total_training_steps") or 0) <= 0:
+                with open_dict(optim):
+                    optim.total_training_steps = max(1, total_optimizer_steps)
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert not self.hybrid_engine
@@ -112,7 +122,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         self._init_dump_executor()
         self.validation_generations_logger = None
         self.max_steps_duration = 0
-        self.progress_bar = None
+        self.progress_bar = tqdm(total=self.total_train_steps, initial=0, desc="Training Progress")
         self.is_last_step = False
         self.prev_step_profile = False
         self.curr_step_profile = False
@@ -141,9 +151,6 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         self.processed_samples = 0
         self.stale_trajectory_processed = 0
         self.current_param_version = 0
-        self.total_train_steps = None
-        self.progress_bar = None
-        self.trigger_parameter_sync_step = config.async_training.trigger_parameter_sync_step
         self.last_ckpt_version = 0
         # When use_trainer_do_validate OR use_dynamic_resource_scheduling is enabled, trainer
         # workers must carry a rollout engine (Role.ActorRollout) so that the master rank
@@ -352,21 +359,6 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # Setup dynamic resource controller if enabled
         if self.dynamic_schedule_enabled:
             await self._setup_dynamic_resource_controller()
-
-    def set_total_train_steps(self, total_training_steps):
-        self.total_train_steps = total_training_steps
-
-        try:
-            OmegaConf.set_struct(self.config, True)
-            with open_dict(self.config):
-                if OmegaConf.select(self.config, "actor_rollout_ref.actor.optim"):
-                    self.config.actor_rollout_ref.actor.optim.total_training_steps = total_training_steps
-                if OmegaConf.select(self.config, "critic.optim"):
-                    self.config.critic.optim.total_training_steps = total_training_steps
-        except Exception as e:
-            print(f"Warning: Could not set total_training_steps in config. Structure missing? Error: {e}")
-
-        self.progress_bar = tqdm(total=self.total_train_steps, initial=0, desc="Training Progress")
 
     def get_actor_wg(self):
         """Get actor worker group"""
@@ -662,16 +654,16 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         If local_trigger_step == 2, 3, ..., restore the parameters of version 1 to calculate the old_log_prob,
         then restore the parameters of the current version.
         """
+        batch.meta_info["old_policy_version"] = self.current_param_version
+        self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
         if self.local_trigger_step == 1:
-            self.actor_rollout_wg.save_model_to_cpu(1)
-            old_log_prob, old_log_prob_mfu = super()._compute_old_log_prob(batch)
-        else:
-            self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
+            return super()._compute_old_log_prob(batch)
+        try:
             self.actor_rollout_wg.restore_model_from_cpu(1)
-            old_log_prob, old_log_prob_mfu = super()._compute_old_log_prob(batch)
+            return super()._compute_old_log_prob(batch)
+        finally:
             self.actor_rollout_wg.restore_model_from_cpu(self.local_trigger_step)
             self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
-        return old_log_prob, old_log_prob_mfu
 
     def _fit_update_local_step(self):
         time_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
@@ -709,7 +701,6 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             [self.rollouter.get_total_produced_samples.remote(), self.rollouter.get_completed_steps.remote()]
         )
         _expect_samples = self.dynamic_schedule_ctx.step_required_samples * _completed_steps
-        _buffer_sampels = self.dynamic_schedule_ctx.step_required_samples * self.staleness_threshold
 
         if self.dynamic_schedule_enabled:
             ctrl = self.dynamic_resource_controller
@@ -717,7 +708,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             ctx = self.dynamic_schedule_ctx
             ctx.total_generated_samples = _total_generated_samples
             ctx.expected_samples = _expect_samples
-            ctx.buffer_samples = _buffer_sampels
+            ctx.buffer_samples = ctx.step_required_samples * max(0, self.staleness_threshold)
             ctx.step_wait_times = list(self._step_wait_times)
             ctx.step_wait_samples = list(self._step_wait_samples)
             should_activate = ctrl.policy.should_activate_after_step(
@@ -1035,6 +1026,14 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         Collect metrics from samples
         """
         if hasattr(batch, "meta_info") and batch.meta_info:
+            # Called at dequeue, before the actor update and weight-version advance.
+            metrics.update(
+                compute_trajectory_staleness_metrics(
+                    batch.non_tensor_batch["min_global_steps"],
+                    batch.non_tensor_batch["max_global_steps"],
+                    self.current_param_version,
+                )
+            )
             trajectory_param_versions = batch.meta_info["trajectory_param_versions"]
             stale_traj_count = sum(1 for v in trajectory_param_versions if self.current_param_version - v >= 1)
             self.stale_trajectory_processed += stale_traj_count

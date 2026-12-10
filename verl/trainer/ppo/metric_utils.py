@@ -17,7 +17,9 @@ Metrics related to the PPO trainer.
 
 import logging
 from collections import defaultdict
+from collections.abc import Sequence
 from functools import partial
+from math import comb
 from typing import Any, Callable
 
 import numpy as np
@@ -34,6 +36,33 @@ from verl.utils.model import update_model_config
 logger = logging.getLogger(__name__)
 
 _NUM_LOCAL_EXPERTS_MODEL_TYPES = {"gpt_oss", "mixtral"}
+
+
+def compute_trajectory_staleness_metrics(
+    min_global_steps: Sequence[int] | np.ndarray,
+    max_global_steps: Sequence[int] | np.ndarray,
+    current_version: int,
+) -> dict[str, Any]:
+    """Summarize trajectory ages in model-version units, before the consuming update.
+
+    V1 passes ``global_steps - 1``; fully async passes ``current_param_version``
+    because several optimizer steps may share one published weight version.
+    Callers exclude padding before passing the per-trajectory version bounds.
+    """
+    oldest = np.asarray(min_global_steps, dtype=np.int64)
+    newest = np.asarray(max_global_steps, dtype=np.int64)
+    if oldest.size == 0:
+        return {}
+    values = {
+        "trajectory_spans": newest - oldest + 1,
+        "trajectory_staleness": current_version - newest,
+        "trajectory_staleness_worst": current_version - oldest,
+    }
+    return {
+        f"training/off_policy/{name}/{stat}": value
+        for name, ages in values.items()
+        for stat, value in (("mean", ages.mean()), ("max", ages.max()), ("min", ages.min()))
+    }
 
 
 @deprecated("verl.utils.metric.reduce_metrics")
@@ -933,6 +962,7 @@ def process_validation_metrics(
     infos_dict: dict[str, list[Any]],
     seed: int = 42,
     expected_acc_counts: dict[tuple[str, str], int] | None = None,
+    pass_at_ks: Sequence[int] = (),
 ) -> dict[str, dict[str, dict[str, float]]]:
     """
     Process validation metrics into a structured format with statistical analysis.
@@ -950,6 +980,8 @@ def process_validation_metrics(
         expected_acc_counts: Expected session count keyed by ``(data_source, uid)``. For data
             sources that emit ``acc``, failure sessions are included with ``acc=0`` while
             ``acc_success_only`` preserves the metric over materialized sessions.
+        pass_at_ks: Values of k for the exact pass@k estimator on binary accuracy. A data source
+            reports pass@k only when every prompt has at least k binary accuracy outcomes.
 
     Returns:
         A nested dictionary with the structure:
@@ -1049,6 +1081,11 @@ def process_validation_metrics(
                 # compute mean and std
                 n_resps = len(var_vals)
                 metric = {f"mean@{n_resps}": float(np_mean(var_vals))}
+                if pass_at_ks and var_name == "acc" and all(value in (0, 1) for value in var_vals):
+                    num_failures = n_resps - int(sum(var_vals))
+                    for k in pass_at_ks:
+                        if 1 <= k <= n_resps:
+                            metric[f"pass@{k}"] = 1 - comb(num_failures, k) / comb(n_resps, k)
 
                 if n_resps > 1:
                     metric[f"std@{n_resps}"] = float(np_std(var_vals))
@@ -1104,5 +1141,7 @@ def process_validation_metrics(
     for data_source, var2metric2uid_vals in data_src2var2metric2uid_vals.items():
         for var_name, metric2uid_vals in var2metric2uid_vals.items():
             for metric_name, uid_vals in metric2uid_vals.items():
+                if metric_name.startswith("pass@") and len(uid_vals) != len(data_src2uid2var2vals[data_source]):
+                    continue
                 data_src2var2metric2val[data_source][var_name][metric_name] = np.mean(uid_vals)
     return data_src2var2metric2val

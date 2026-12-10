@@ -107,6 +107,26 @@ async def test_success_masks_observations_and_places_reward(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_trajectory_tracks_weight_version_range_across_turns(monkeypatch):
+    monkeypatch.setattr(module, "ALFWorldProcessEnvironment", Environment)
+    server = SimpleNamespace(
+        generate=AsyncMock(
+            side_effect=[
+                SimpleNamespace(
+                    token_ids=[97], log_probs=[-0.5], extra_fields={"min_global_steps": 2, "max_global_steps": 3}
+                ),
+                SimpleNamespace(
+                    token_ids=[97], log_probs=[-0.5], extra_fields={"min_global_steps": 4, "max_global_steps": 5}
+                ),
+            ]
+        )
+    )
+    output = await make_agent(server=server).run({"logprobs": True}, extra_info={"game_file": "a"})
+    assert output.extra_fields["min_global_steps"] == 2
+    assert output.extra_fields["max_global_steps"] == 5
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("budget,steps", [(1, 50), (100, 1), (2, 50)])
 async def test_budget_and_step_limit_end_on_action(monkeypatch, budget, steps):
     monkeypatch.setattr(module, "ALFWorldProcessEnvironment", Environment)

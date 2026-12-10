@@ -22,13 +22,109 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from hydra import compose, initialize_config_module
 from omegaconf import OmegaConf
+from transfer_queue import KVBatchMeta
 
 from verl.trainer.ppo.utils import Role
 from verl.trainer.ppo.v1 import trainer_separate_async as separate_async_module
 from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
+
+
+@pytest.mark.parametrize("precompute,bypass", [(True, False), (False, False), (True, True)])
+def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass):
+    overrides = [
+        "trainer.v1.trainer_mode=separate_async",
+        "trainer.v1.separate_async.hybrid_rollout.enable_switch=false",
+        "actor_rollout_ref.rollout.nnodes=2",
+        "actor_rollout_ref.rollout.n_gpus_per_node=8",
+        "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl",
+        "data.train_batch_size=32",
+        "actor_rollout_ref.actor.ppo_mini_batch_size=8",
+        "actor_rollout_ref.actor.megatron.router_replay.mode=R3",
+        "actor_rollout_ref.rollout.enable_rollout_routing_replay=true",
+        "actor_rollout_ref.rollout.calculate_log_probs=true",
+        f"actor_rollout_ref.actor.megatron.router_replay.logprob_decomposition_interval={int(not bypass)}",
+        f"algorithm.rollout_correction.bypass_mode={bypass}",
+        "algorithm.adv_estimator=grpo",
+    ]
+    if precompute:
+        overrides.append("trainer.v1.separate_async.precompute_old_log_probs=true")
+    with initialize_config_module(config_module="verl.trainer.config", version_base=None):
+        config = compose(config_name="ppo_megatron_trainer", overrides=overrides)
+    monkeypatch.setattr(PPOTrainer, "_build_replay_buffer", lambda self: MagicMock())
+    trainer = PPOTrainerSeparateAsync(config)
+    trainer.current_mode = HybridEngineMode.TRAINER
+    trainer.global_steps = 1
+    trainer.prepare_step = lambda: {}
+    trainer.reward_loop_manager = SimpleNamespace(reward_loop_worker_handles=[])
+    trainer._balance_batch = lambda batch, metrics: batch
+    trainer._compute_advantage = lambda batch, metrics: batch
+    trainer.actor_rollout_wg = worker = MagicMock()
+
+    keys = [f"batch-{i}" for i in range(4)]
+    events = []
+    version = 0
+    snapshots = {}
+
+    def sample(*, global_steps, partition_id, batch_size):
+        assert batch_size == 8
+        i = trainer.local_trigger_step
+        events.append(("sample", i))
+        return KVBatchMeta(partition_id=partition_id, keys=[keys[i]], tags=[{}]), {}
+
+    def restore(slot):
+        nonlocal version
+        version = snapshots[slot]
+
+    def score(self, batch, metrics):
+        i = self.local_trigger_step
+        assert batch.keys == [keys[i]]
+        if not bypass:
+            assert version == 0
+        metrics["batch_index"] = i
+        events.append(("old", i))
+        return batch
+
+    def update(batch):
+        nonlocal version
+        i = trainer.local_trigger_step
+        assert batch.keys == [keys[i]] and version == i
+        version += 1
+        events.append(("update", i))
+        return {"metrics": {"mfu": 0.0}}
+
+    def diagnose(batch):
+        i = trainer.local_trigger_step
+        assert batch.keys == [keys[i]] and version == i
+        events.append(("diagnose", i))
+        return {}
+
+    trainer.replay_buffer.sample.side_effect = sample
+    worker.save_model_to_cpu.side_effect = lambda slot: snapshots.update({slot: version})
+    worker.restore_model_from_cpu.side_effect = restore
+    worker.clear_cpu_model.side_effect = snapshots.pop
+    worker.update_actor.side_effect = update
+    monkeypatch.setattr(PPOTrainer, "_compute_old_log_prob", score)
+    trainer._prepare_logprob_decomposition = diagnose
+    metrics = {}
+    trainer.on_step_begin()
+    with caplog.at_level("INFO", logger="verl.trainer.ppo.v1.trainer_base"):
+        batch = trainer.step(metrics, {})
+    samples = [msg for msg in caplog.messages if msg.startswith("[local_batch]")]
+    assert len(samples) == 4
+    for i, msg in enumerate(samples):
+        assert f"step=1 trigger={i} target_groups=8 sample_s=" in msg and "after_sample_to_old_s=" in msg
+
+    prepare = [[("sample", i), ("old", i)] for i in range(4)]
+    train = [[("update", i)] if bypass else [("diagnose", i), ("update", i)] for i in range(4)]
+    stages = prepare + train if precompute and not bypass else [a + b for a, b in zip(prepare, train, strict=True)]
+    assert events == [event for stage in stages for event in stage]
+    assert batch.keys == keys and metrics["batch_index"] == 1.5
+    assert worker.save_model_to_cpu.call_count == (0 if precompute or bypass else 4)
+    assert worker.restore_model_from_cpu.call_count == (0 if precompute or bypass else 6)
 
 
 def _make_trainer(
@@ -129,6 +225,7 @@ class TestHybridEngineDisabled:
 
         trainer._init_resource_pool_mgr()
 
+        assert trainer.resource_pool_manager.same_site_pool == trainer.mapping[Role.Actor]
         assert Role.Actor in trainer.role_worker_mapping
         assert Role.ActorRollout not in trainer.role_worker_mapping
         assert Role.ActorRolloutRef not in trainer.role_worker_mapping
