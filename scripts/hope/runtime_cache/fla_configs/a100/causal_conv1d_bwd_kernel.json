@@ -1,0 +1,62 @@
+{
+  "kernel_name": "causal_conv1d_bwd_kernel",
+  "triton_version": "3.7.1",
+  "default_config": {
+    "kwargs": {
+      "BD": 32
+    },
+    "num_warps": 4,
+    "num_stages": 3,
+    "num_ctas": 1
+  },
+  "autotune_entries": {
+    "4f5a5e7e8a52ef95ca09cdb93de7d8ec": {
+      "autotune_key": [
+        4096,
+        4,
+        9,
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.float32",
+        "torch.int32",
+        "torch.int32"
+      ],
+      "config": {
+        "kwargs": {
+          "BD": 16
+        },
+        "num_warps": 4,
+        "num_stages": 3,
+        "num_ctas": 1
+      }
+    },
+    "3bace7e1649488feeceb7e94eec8f317": {
+      "autotune_key": [
+        4096,
+        4,
+        9,
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.bfloat16",
+        "torch.float32",
+        "torch.int64",
+        "torch.int64"
+      ],
+      "config": {
+        "kwargs": {
+          "BD": 16
+        },
+        "num_warps": 4,
+        "num_stages": 3,
+        "num_ctas": 1
+      }
+    }
+  }
+}

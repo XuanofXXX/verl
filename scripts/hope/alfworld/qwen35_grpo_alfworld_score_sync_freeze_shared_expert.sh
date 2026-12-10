@@ -9,16 +9,6 @@ export PATH="${VERL_DIR}/.venv/bin:${PATH}"
 export PYTHONPATH="${VERL_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 export VERL_ISOLATE_TRITON_CACHE=1
 
-# Try node-local compilation caches and log whether Python keeps these paths.
-QWEN35_RUNTIME_CACHE_ROOT=$(mktemp -d "/tmp/verl-qwen35-cache-${UID}-XXXXXXXX")
-export TRITON_CACHE_DIR="${QWEN35_RUNTIME_CACHE_ROOT}/triton"
-export TORCHINDUCTOR_CACHE_DIR="${QWEN35_RUNTIME_CACHE_ROOT}/torchinductor"
-mkdir -p "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
-echo "[runtime-cache requested] TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
-echo "[runtime-cache requested] TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
-"${VERL_DIR}/.venv/bin/python" -c 'import os; print("[runtime-cache effective] TRITON_CACHE_DIR=" + os.environ.get("TRITON_CACHE_DIR", "")); print("[runtime-cache effective] TORCHINDUCTOR_CACHE_DIR=" + os.environ.get("TORCHINDUCTOR_CACHE_DIR", ""))'
-unset QWEN35_RUNTIME_CACHE_ROOT
-
 
 cd "${VERL_DIR}/scripts/hope"
 
@@ -73,7 +63,7 @@ export MAX_RESPONSE_LENGTH=$((1024 * 16))
 export TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
 export PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-8}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.65}
-export ROLLOUT_N=${ROLLOUT_N:-32}
+export ROLLOUT_N=32
 export FILTER_GROUPS_ENABLE=true
 
 

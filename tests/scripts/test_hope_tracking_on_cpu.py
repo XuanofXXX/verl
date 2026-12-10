@@ -14,6 +14,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from verl.utils.tracking import Tracking
+from verl.utils.wandb_retry import wait_wandb
 
 ROOT = Path(__file__).resolve().parents[2]
 METADATA = {
@@ -35,11 +36,19 @@ def _tracking_env(overrides):
     metadata = "project_name=" + source.split("\nproject_name=", 1)[1].split("\nVERL_DIR=", 1)[0]
     logdirs = "export SWANLAB_LOG_DIR=" + source.split("export SWANLAB_LOG_DIR=", 1)[1].split("\n", 1)[0]
     capture = "\n".join(["set -euo pipefail", selection, name, metadata, logdirs, "exec \"$TEST_PYTHON\" - <<'PY'"])
-    fields = [*METADATA, "WANDB_RUN_NAME", "WANDB_MODE", "SWANLAB_MODE", "SWANLAB_LOG_DIR", "TRACKING_LOGGERS"]
+    fields = [
+        *METADATA,
+        "WANDB_RUN_NAME",
+        "WANDB_MODE",
+        "SWANLAB_MODE",
+        "SWANLAB_LOG_DIR",
+        "TRACKING_LOGGERS",
+        "wandb_live_sync",
+    ]
     capture += "\nimport json, os\nprint(json.dumps({key: os.environ.get(key) for key in " + repr(fields) + "}))\nPY\n"
     # TRACKING_LOGGERS is a shell variable, so export it just for the capture.
-    capture = capture.replace('exec "$TEST_PYTHON"', 'export TRACKING_LOGGERS\nexec "$TEST_PYTHON"')
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("WANDB_", "SWANLAB_"))}
+    capture = capture.replace('exec "$TEST_PYTHON"', 'export TRACKING_LOGGERS wandb_live_sync\nexec "$TEST_PYTHON"')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("WANDB_", "SWANLAB_", "VERL_WANDB_"))}
     env.update(TEST_PYTHON=sys.executable, RUN_NAME="derived-run", PROJECT_NAME="test-project", LOG_DIR="/tmp/test-run")
     env.update(overrides)
     result = subprocess.run(["bash", "-c", capture], env=env, text=True, capture_output=True, check=True, timeout=20)
@@ -52,6 +61,8 @@ def _tracking_env(overrides):
         ({}, ["wandb"], "offline", None),
         ({"WANDB_API_KEY": ""}, ["wandb"], "offline", None),
         ({"WANDB_MODE": "online"}, ["wandb"], "online", None),
+        ({"WANDB_CHECK_ONLY": "1"}, ["wandb"], None, None),
+        ({"WANDB_RESUME": "allow"}, ["wandb"], None, None),
         ({"SWANLAB_API_KEY": "test-key"}, ["wandb", "swanlab"], "offline", "cloud"),
         (
             {"WANDB_MODE": "offline", "SWANLAB_API_KEY": "test-key", "SWANLAB_MODE": "offline"},
@@ -70,6 +81,12 @@ def test_backends_and_modes_are_independent(overrides, backends, wandb_mode, swa
     ]
     assert env["WANDB_MODE"] == wandb_mode
     assert env["SWANLAB_MODE"] == swanlab_mode
+    assert env["wandb_live_sync"] == ("1" if wandb_mode == "offline" and "WANDB_MODE" not in overrides else "0")
+
+
+def test_explicit_offline_writer_can_enable_template_uploader():
+    env = _tracking_env({"WANDB_MODE": "offline", "VERL_WANDB_LIVE_SYNC": "1"})
+    assert env["WANDB_MODE"] == "offline" and env["wandb_live_sync"] == "1"
 
 
 @pytest.mark.parametrize("explicit", [None, "custom", ""])
@@ -107,6 +124,7 @@ def test_tracking_passes_synced_metadata_to_swanlab(monkeypatch):
     swanlab = MagicMock()
     monkeypatch.setitem(sys.modules, "swanlab", swanlab)
     tracking = Tracking("fallback-project", "fallback-name", default_backend=["swanlab"])
+    wait_wandb(timeout=10)
     kwargs = swanlab.init.call_args.kwargs
     assert kwargs["project"] == "test-project"
     assert kwargs["experiment_name"] == "display-name"
@@ -116,6 +134,7 @@ def test_tracking_passes_synced_metadata_to_swanlab(monkeypatch):
     assert kwargs["description"] == "notes"
     assert kwargs["workspace"] == "team"
     tracking.finish()
+    wait_wandb(timeout=10)
 
 
 def test_v1_logs_to_offline_wandb_and_cloud_swanlab(monkeypatch):
@@ -154,6 +173,7 @@ def test_v1_logs_to_offline_wandb_and_cloud_swanlab(monkeypatch):
     trainer._validate.return_value = {"val/smoke": 1.0}
 
     PPOTrainer.fit(trainer, MagicMock())
+    wait_wandb(timeout=10)
 
     assert wandb.init.call_args.kwargs["name"] == "shared-name"
     assert swanlab.init.call_args.kwargs["experiment_name"] == "shared-name"
@@ -163,3 +183,4 @@ def test_v1_logs_to_offline_wandb_and_cloud_swanlab(monkeypatch):
     for sdk in (wandb, swanlab):
         sdk.log.assert_called_once_with(data={"val/smoke": 1.0}, step=0)
     trainer.logger.finish()
+    wait_wandb(timeout=10)

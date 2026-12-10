@@ -37,8 +37,8 @@ export DIST_CKPT_PATH=""
 
 
 ########## Exp name settings ##########
-export RUN_PREFIX=alf_grpo_sync
-export WANDB_TAGS="qwen35_35b_a3b,alfworld,grpo_no_kl,sync"
+export RUN_PREFIX=alf_grpo
+export WANDB_TAGS="qwen35_35b_a3b,alfworld,grpo_no_kl"
 
 
 ########## Metric observation ##########
@@ -73,8 +73,8 @@ export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
 export MAX_RESPONSE_LENGTH=$((1024 * 16))
 export TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
 export PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-8}
-export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.6}
-export ROLLOUT_N=${ROLLOUT_N:-16}
+export ROLLOUT_GPU_MEM_UTIL=0.65
+export ROLLOUT_N=32
 
 
 ########## Training ##########
