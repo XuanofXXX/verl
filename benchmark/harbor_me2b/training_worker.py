@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sys
+import time
 import traceback
 from pathlib import Path
 
@@ -19,8 +20,11 @@ def load_credentials():
         os.environ["E2B_API_KEY"] = key
 
 
-async def serve(protocol):
-    from examples.tmax.sandbox import HarborSandbox
+async def serve(protocol, sandbox_class=None):
+    if sandbox_class is None:
+        from examples.tmax.sandbox import HarborSandbox
+
+        sandbox_class = HarborSandbox
 
     task = asyncio.current_task()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
@@ -29,6 +33,7 @@ async def serve(protocol):
     reader = asyncio.StreamReader(limit=1024 * 1024)
     await asyncio.get_running_loop().connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     sandbox = None
+    resources = contextlib.AsyncExitStack()
     try:
         while line := await reader.readline():
             try:
@@ -36,8 +41,26 @@ async def serve(protocol):
                 method = request["method"]
                 if method == "start" and sandbox is None:
                     load_credentials()
-                    sandbox = HarborSandbox(**request["config"], backend="me2b")
+                    config = request["config"]
+                    pool = config.pop("template_pool", None)
+                    if pool:
+                        from examples.tmax.pool_client import lease
+
+                        requested = time.monotonic()
+                        config["template_map"] = await resources.enter_async_context(
+                            lease(config["log_dir"], config["task_sha256"], pool["wait_timeout"])
+                        )
+                        leased = time.monotonic()
+                    sandbox = sandbox_class(**config, backend="me2b")
+                    resources.push_async_callback(sandbox.close)
                     await sandbox.start()
+                    if pool:
+                        metrics = dict(
+                            task=Path(config["task_dir"]).name,
+                            template_wait_s=leased - requested,
+                            sandbox_setup_s=time.monotonic() - leased,
+                        )
+                        (sandbox.paths.trial_dir / "pool_timing.json").write_text(json.dumps(metrics) + "\n")
                     result = {
                         "episode_timeout": sandbox.episode_timeout,
                         "command_timeout": sandbox.command_timeout,
@@ -68,8 +91,7 @@ async def serve(protocol):
     except asyncio.CancelledError:
         pass
     finally:
-        if sandbox is not None:
-            await sandbox.close()
+        await resources.aclose()
 
 
 if __name__ == "__main__":

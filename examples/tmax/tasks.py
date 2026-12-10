@@ -16,6 +16,9 @@
 import hashlib
 import json
 import math
+import re
+import shlex
+from functools import cache
 from pathlib import Path
 
 import tomllib
@@ -31,11 +34,18 @@ BASH_TOOL = {
     "type": "function",
     "function": {
         "name": "bash",
-        "description": "Execute a command in this task's persistent Linux sandbox.",
+        "description": (
+            "Run a shell command synchronously by default. For a long-running service, use mode=start "
+            "with a foreground command (omit &). It returns a task_id. Use status, logs (latest output), "
+            "or stop with that task_id. Services persist through verification unless stopped."
+        ),
         "parameters": {
             "type": "object",
-            "properties": {"command": {"type": "string"}},
-            "required": ["command"],
+            "properties": {
+                "command": {"type": "string"},
+                "mode": {"type": "string", "enum": ["run", "start", "status", "logs", "stop"]},
+                "task_id": {"type": "string"},
+            },
             "additionalProperties": False,
         },
     },
@@ -98,11 +108,30 @@ def parse_reward(rewards, key="reward"):
     return float(value)
 
 
+@cache
+def _background_script():
+    return Path(__file__).with_name("background.sh").read_text()
+
+
 def parse_command(arguments):
     args = json.loads(arguments)
-    if not isinstance(args, dict) or set(args) != {"command"}:
-        raise ValueError("Expected only a command argument")
-    command = args["command"]
-    if not isinstance(command, str) or not command.strip() or len(command) > 65536:
-        raise ValueError("command must be a nonempty string of at most 65536 characters")
-    return command
+    if not isinstance(args, dict):
+        raise ValueError("Expected a bash argument object")
+    mode = args.get("mode", "run")
+    if mode in ("run", "start"):
+        if set(args) - {"mode", "command"}:
+            raise ValueError("Use command with run or start")
+        value = args.get("command")
+        if not isinstance(value, str) or not value.strip() or len(value) > 65536:
+            raise ValueError("command must be a nonempty string of at most 65536 characters")
+        if mode == "run":
+            return value
+    elif mode in ("status", "logs", "stop"):
+        value = args.get("task_id")
+        if set(args) != {"mode", "task_id"} or not isinstance(value, str) or not re.fullmatch(
+            r"tmax-bg-[a-zA-Z0-9]{12}", value
+        ):
+            raise ValueError("Provide the task_id returned by start")
+    else:
+        raise ValueError("Unknown bash mode")
+    return shlex.join(["bash", "-c", _background_script(), "tmax", mode, value])

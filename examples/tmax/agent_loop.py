@@ -84,7 +84,7 @@ class TMaxAgentLoop(AgentLoopBase):
         info = kwargs["extra_info"]
         async with worker_slots(self.max_concurrent):
             options = dict(self.sandbox_config)
-            if self.sandbox_backend == "me2b":
+            if self.sandbox_backend == "me2b" and not options.get("template_pool"):
                 if not info.get("template"):
                     raise ValueError("ME2B training data must be qualified on a pinned template")
                 options["expected_template"] = info["template"]
@@ -197,7 +197,7 @@ class TMaxAgentLoop(AgentLoopBase):
                 reason = "final_answer"
                 break
             if len(tool_calls) != 1 or tool_calls[0].name != "bash":
-                observation = "Format error: issue exactly one bash tool call with a command argument."
+                observation = "Format error: issue exactly one bash tool call."
                 assistant = {"role": "assistant", "content": text}
                 feedback = {"role": "user", "content": observation}
             else:

@@ -124,6 +124,7 @@ class HarborSandbox:
                 {
                     "task_dir": str(Path(task_dir).resolve()),
                     "task_sha256": digest,
+                    **({"template": entry["template"], "build_id": entry.get("build_id")} if backend == "me2b" else {}),
                     "episode_timeout": self.episode_timeout,
                     "command_timeout": self.command_timeout,
                     "verifier_timeout": self.verifier_timeout,

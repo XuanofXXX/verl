@@ -168,6 +168,18 @@ def fake_sandbox(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_me2b_only_dynamic_pool_accepts_unpinned_rows():
+    agent = make_agent()
+    agent.sandbox_backend = "me2b"
+    with pytest.raises(ValueError, match="pinned template"):
+        await run(agent)
+    agent.sandbox_config["template_pool"] = {"capacity": 1}
+    result = await run(agent)
+    assert result.reward_score == 1
+    assert Environment.instances[0].closed
+
+
+@pytest.mark.asyncio
 async def test_multiturn_reward_masks_and_routes():
     result = await run(make_agent(replay=True))
     assert result.reward_score == 1

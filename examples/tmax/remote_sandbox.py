@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 
 class RemoteHarborSandbox:
+    worker_module = "harbor_me2b.training_worker"
+
     def __init__(self, task_dir, task_sha256, python, repo_dir, api_key_file, connection_env=None, **sandbox):
         self.python, self.repo_dir = python, repo_dir
         self.request = dict(task_dir=task_dir, task_sha256=task_sha256, **sandbox)
@@ -50,13 +52,14 @@ class RemoteHarborSandbox:
         self.process = await asyncio.create_subprocess_exec(
             self.python,
             "-m",
-            "harbor_me2b.training_worker",
+            self.worker_module,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             env=env,
             limit=1024 * 1024,
         )
-        async with asyncio.timeout(float(self.request.get("setup_timeout", 900)) + 30):
+        pool_wait = self.request.get("template_pool", {}).get("wait_timeout", 0)
+        async with asyncio.timeout(float(self.request.get("setup_timeout", 900)) + pool_wait + 30):
             result = await self._call("start", config=self.request)
         self.episode_timeout = result["episode_timeout"]
         self.command_timeout = result.get("command_timeout", self.command_timeout)

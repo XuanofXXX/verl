@@ -5,7 +5,7 @@
 rollout n=8、actor PP=1、prompt=8192、response=40960。后者是所有模型输出和工具
 观察的累计 token 预算。2 个 agent worker，各最多 4 个活动沙箱。
 
-当前实验固定使用 `data/tmax_me2b/subset100` 的 100 个合格任务，90 个用于训练、
+默认静态配置使用 `data/tmax_me2b/subset100` 的 100 个合格任务，90 个用于训练、
 10 个用于内部验证。启动预检会核对 parquet、模板映射与 `subset.json` 完全一致。
 
 `build_tasks` 构建的是 Terminal-Bench 2 的评测环境。TMax 使用自己的任务、初始
@@ -80,6 +80,102 @@ ME2B 缓存快照不会保留 `/tmp` 安装脚本：构建器将这类脚本 COP
 `https_proxy`、`no_proxy`，用 `configure_me2b --sandbox-env FILE` 写入训练配置；
 验收时也应使用 `qualify --sandbox-env FILE` 传入同一配置，保持环境一致。不要把模型
 或训练节点的所有环境变量传入沙箱。
+
+## V1 动态模板池
+
+用 `--pool-capacity` 限制每个作业同时持有的临时题目模板数。默认 0 沿用固定模板。
+准备数据时仍逐题构建并运行 verifier，合格后就可以释放模板，因此题库可以大于平台空余名额。
+共享基础模板、已有固定模板和其他作业另占配额。支持的 Dockerfile 范围与上文相同。
+
+### Qwen3.5 Agentic 的 4000 题配置
+
+从仓库根目录执行一次准备。中断后重复同一命令即可续跑。
+
+```bash
+bash scripts/hope/qwen35/prepare_tmax_pool4000.sh
+```
+
+[准备脚本](../../scripts/hope/qwen35/prepare_tmax_pool4000.sh)从本机向 ME2B 提交临时模板构建并逐题运行 verifier。
+首次准备会为本批入选题目执行构建和验收，平台可复用已有构建层。池满时回收空闲模板，结束时清池。
+进度在 `data/tmax_me2b/pool4000/preparation.json`。同目录已有 `candidates.json` 时，脚本沿用这份候选名单，
+续跑时准备程序会校验其哈希。4000 题重新划分训练与验证集。本次候选名单排除了 `subset100` 与 `pool500` 的验证提示。
+
+| 参数 | 当前值 | 作用 |
+| --- | --- | --- |
+| `--count`、`--valid-size`、`--max-candidates` | 4000、400、8000 | 目标为 3600 训、400 验。候选不足或达到检查上限会报错。 |
+| `--pool-capacity`、`--workers` | 64、2 | 启用动态模板池，最多同时持有 64 个题目模板，最多 2 路构建。准备程序会把两项写入训练用的 agent 配置。 |
+| `--max-concurrent` | 50 | 每个 agent worker 最多 50 条活动轨迹。[V1 训练配置](../../verl/trainer/config/ppo_tmax.yaml)默认有 2 个 worker，单作业最多 100 条。 |
+
+[Qwen3.5 公共入口](../../scripts/hope/qwen35/run_qwen35.sh)的 `DATA=agentic` 默认读取 `data/tmax_me2b/pool4000`。
+准备程序生成的 `trainer.yaml` 选择 `PooledTMaxDataset`，由 DataLoader 按取题顺序预构建。
+准备完成后可运行 `bash scripts/hope/qwen35/agentic_grpo_a2r2_muon_64bs.sh --check` 检查训练配置。
+需要运行其他已准备好的题库时，显式设置 `TMAX_DATA_DIR`。
+
+### 其他池容量示例
+
+例如，沿用当前 A2R2 的 100 轮和每 worker 50 个沙箱上限，先准备一个较大子集。
+16 个名额、2 个构建线程只是起始配置，运行前按实际空余配额调整。
+
+```bash
+export TMAX_DATA_DIR="$PWD/data/tmax_me2b/pool256"
+PYTHONPATH=.:benchmark .venv-harbor/bin/python -m harbor_me2b.prepare_training \
+  --output "$TMAX_DATA_DIR" --count 256 --valid-size 16 --max-candidates 1024 \
+  --pool-capacity 16 --workers 2 --max-turns 100 --max-concurrent 50
+PREFLIGHT_ONLY=1 bash scripts/hope/terminal_bench/tmax_a2r2.sh
+```
+
+训练仍使用 `tmax_a2r2.sh`。确保远端启动脚本也收到同一个绝对路径 `TMAX_DATA_DIR`。
+若只想切换已有 100 题，使用下面的独立目录，保留原始数据和模板。
+
+```bash
+export TMAX_DATA_DIR="$PWD/data/tmax_me2b/pool100"
+mkdir -p "$TMAX_DATA_DIR"
+cp data/tmax_me2b/subset100/{train.parquet,valid.parquet,manifest.json,templates.json,subset.json,qualification.json} "$TMAX_DATA_DIR/"
+.venv/bin/python -m examples.tmax.configure_me2b --data-dir "$TMAX_DATA_DIR" \
+  --sandbox-env data/tmax_me2b/sandbox-env.json --max-turns 100 --max-concurrent 50 \
+  --pool-capacity 16 --pool-workers 2 --pool-wait-timeout 1800
+PREFLIGHT_ONLY=1 bash scripts/hope/terminal_bench/tmax_a2r2.sh
+```
+
+- V1 在 fit 期间启动一个协调进程。训练和验证共用它。各节点需要可读写同一个绝对路径
+  `tmax.sandbox.log_dir`，并能连通 driver 的 Ray 节点 IP 和动态 TCP 端口。各作业使用独立目录。
+- DataLoader 取题时异步预构建，沿用实际采样顺序。提前量取决于 worker 数和预取深度。
+  设为零个 worker 时只能随取随建。未命中时 rollout 等待构建，默认最多 1800 秒。
+  同题并发共享一次构建，每条轨迹独立创建沙箱。等待模板不计入答题时间。
+- 池满时按最近使用顺序回收空闲模板。全部占用时等待。只有登记的临时模板且别名、构建 ID
+  一致、平台上无关联沙箱时才删除。正常结束时清池。进程被强杀后，在同一日志目录重新启动
+  会核对遗留的 `owned.json`，仍有沙箱或身份不符时停止并报错。平台已受理但尚未登记 ID
+  时若断电，需按构建日志和随机别名人工核查。不会扫描删除其他作业的模板。
+- `templates.json` 保留验收记录。重建沿用当时的底座和构建环境，允许平台复用上传文件和构建层。
+  缓存可能过期，外部依赖也可能变化。实际模板和构建 ID 写入各 trial 的 `task.json`。
+  查看 `.template-pool/pool.log` 中的构建、等待、回收时间和各模板的 `build.log`。
+
+### 单槽位实测
+
+在独立目录准备两道合格题，设置 `--count 2 --valid-size 1 --pool-capacity 1 --workers 1`。
+下面的探针使用 Hydra、一个 StatefulDataLoader worker 和真实 Harbor 沙箱，输出目录须为新目录。
+
+```bash
+.venv/bin/python -m examples.tmax.probe_pool \
+  --config "$TWO_TASK_DIR/agent_loop.yaml" --output "$NEW_PROBE_DIR"
+```
+
+探针按 A、B、A 取题，第一轮并发启动两个沙箱，检查模板复用和文件隔离。
+两道题各执行一次 no-op verifier。每次都等预取完成再计沙箱启动时间，不能据此推算训练时能隐藏多少构建开销。
+2026-12-06 在已有基础模板上，音频题和 CSV 题首次验收的构建分别耗时 35.3 秒和 107.6 秒。
+两题的 task.toml 都未提供成品 docker_image。ME2B 接收构建配方，缓存命中时直接复用平台上的层，
+日志无法判断是谁创建了这些层。回收后再次构建，三次分别命中 14/14、6/6、14/14 个 builder 步骤。
+
+| 取题顺序 | ME2B 构建调用 | 取题到就绪（含换题回收） | 就绪后启动独立沙箱 |
+| --- | ---: | ---: | ---: |
+| 音频 A，两条并发 | 13.76 s | 13.91 s | 3.17 / 3.27 s |
+| CSV B | 11.34 s | 12.68 s | 2.45 s |
+| 再取 A | 14.80 s | 15.99 s | 3.14 s |
+
+已就绪模板的租用等待为 0.096 至 0.111 秒，包含在沙箱启动时间内。
+[复测明细](../../benchmark/harbor_me2b/runs/tmax-pool-smoke-20261206/live4/timings.json)
+和[协调进程日志](../../benchmark/harbor_me2b/runs/tmax-pool-smoke-20261206/live4/trials/.template-pool/pool.log)
+保存在共享盘，未纳入 Git。该测试不加载模型，也不测跨节点吞吐。
 
 ## 提交训练
 

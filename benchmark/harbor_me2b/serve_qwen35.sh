@@ -2,6 +2,8 @@
 set -euo pipefail
 
 repo_root="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl"
+export CUDA_VISIBLE_DEVICES=4,5
+export TENSOR_PARALLEL_SIZE=$(awk -F, '{print NF}' <<< "$CUDA_VISIBLE_DEVICES")
 : "${CUDA_VISIBLE_DEVICES:?Select idle GPUs explicitly, e.g. CUDA_VISIBLE_DEVICES=4,5,6,7}"
 model_path=${MODEL_PATH:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-hmart-peisongpa/banma_aigc/model/huggingface.co/Qwen/Qwen3.5-35B-A3B}
 
@@ -29,7 +31,7 @@ exec "${VLLM_PYTHON:-$repo_root/.venv/bin/python}" \
   --served-model-name qwen35-35b-a3b \
   --host 127.0.0.1 \
   --port "${PORT:-18080}" \
-  --tensor-parallel-size "${TENSOR_PARALLEL_SIZE:-4}" \
+  --tensor-parallel-size "${TENSOR_PARALLEL_SIZE:-2}" \
   --enable-expert-parallel \
   --enable-prefix-caching \
   --dtype bfloat16 \

@@ -13,6 +13,7 @@
 # limitations under the License.
 import logging
 import os
+from contextlib import nullcontext
 from pprint import pprint
 
 import hydra
@@ -152,7 +153,10 @@ class TaskRunnerV1:
             self.trainer = trainer_cls(config=config)
             self.trainer.init()
             self.init_agent_loop_manager()
-            self.trainer.fit(self.agent_loop_manager)
+            dataset = getattr(self.trainer, "train_dataset", None)
+            rollout_context = getattr(dataset, "rollout_context", nullcontext)
+            with rollout_context():
+                self.trainer.fit(self.agent_loop_manager)
             succeeded = True
         finally:
             try:

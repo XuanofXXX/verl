@@ -85,6 +85,81 @@ def cached_build(builder, *, attempts, **kwargs):
             time.sleep(min(5 * (attempt + 1), 30))
 
 
+def probe_base(alias, key):
+    base = Sandbox.create(alias, api_key=key, timeout=120, request_timeout=30)
+    try:
+        base.commands.run(
+            'set -eu; . /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:22.04; dpkg --audit', user="root"
+        )
+        base_env = {"PATH": base.commands.run("printf '%s' \"$PATH\"", user="root").stdout}
+    finally:
+        base.kill()
+    return base_env
+
+
+def task_recipe(task, base, shared):
+    _, digest = inspect_task(task)
+    config = tomllib.loads((task / "task.toml").read_text())["environment"]
+    instructions = DockerfileParser(path=str(task / "environment/Dockerfile")).structure
+    bases = [x["value"] for x in instructions if x["instruction"] == "FROM"]
+    if bases != ["ubuntu:22.04"]:
+        raise ValueError(f"Requires a separate base adapter: {bases}")
+    if any((task / "environment").glob("*compose*.y*ml")):
+        raise ValueError("ME2B does not support Compose")
+    if config.get("gpus", 0):
+        raise ValueError("GPU task templates are not supported")
+    inherited = (
+        shared
+        if shared and (task / "environment/Dockerfile").read_text().startswith(shared["dockerfile_prefix"])
+        else None
+    )
+    effective_base = inherited["alias"] if inherited else base
+    installed = {"base_install.sh": inherited["script_sha256"]} if inherited else {}
+    return digest, config, inherited, effective_base, installed
+
+
+def build_task(task, recipe, base_env, run_env, alias, key, attempts, log_path, on_log=None):
+    digest, config, inherited, effective_base, installed = recipe
+    builder, info = source_template(
+        task,
+        effective_base,
+        base_env=base_env,
+        persist_tmp_scripts=True,
+        run_env=run_env,
+        installed_scripts=installed,
+    )
+    with log_path.open("w") as log:
+
+        def record(entry):
+            log.write(str(entry) + "\n")
+            log.flush()
+            if on_log:
+                on_log(entry)
+
+        result = cached_build(
+            builder,
+            attempts=attempts,
+            alias=alias,
+            api_key=key,
+            cpu_count=config.get("cpus", 1),
+            memory_mb=config.get("memory_mb", 2048),
+            on_build_logs=record,
+        )
+    return dict(
+        info,
+        task=task.name,
+        build_id=result.build_id,
+        status="success",
+        template=result.template_id,
+        task_sha256=digest,
+        docker_image=config.get("docker_image"),
+        alias=alias,
+        cpus=config.get("cpus", 1),
+        memory_mb=config.get("memory_mb", 2048),
+        shared_base_template=inherited["template"] if inherited else None,
+    )
+
+
 def build(args):
     load_credentials()
     key = os.environ["E2B_API_KEY"]
@@ -107,14 +182,7 @@ def build(args):
                 on_build_logs=lambda entry: (log.write(str(entry) + "\n"), log.flush()),
             )
     print(f"Reusing base {args.base}; platform caches enabled", flush=True)
-    base = Sandbox.create(args.base, api_key=key, timeout=120, request_timeout=30)
-    try:
-        base.commands.run(
-            'set -eu; . /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:22.04; dpkg --audit', user="root"
-        )
-        base_env = {"PATH": base.commands.run("printf '%s' \"$PATH\"", user="root").stdout}
-    finally:
-        base.kill()
+    base_env = probe_base(args.base, key)
     tasks = discover_tasks(args.tasks_root)[: args.limit]
     if not tasks or len({p.name for p in tasks}) != len(tasks):
         raise ValueError("Need nonempty tasks with unique directory names")
@@ -123,23 +191,8 @@ def build(args):
         report_path = args.output / f"{task.name}.json"
         report = {"task": task.name, "status": "failed"}
         try:
-            _, digest = inspect_task(task)
-            config = tomllib.loads((task / "task.toml").read_text())["environment"]
-            instructions = DockerfileParser(path=str(task / "environment/Dockerfile")).structure
-            bases = [x["value"] for x in instructions if x["instruction"] == "FROM"]
-            if bases != ["ubuntu:22.04"]:
-                raise ValueError(f"Requires a separate base adapter: {bases}")
-            if any((task / "environment").glob("*compose*.y*ml")):
-                raise ValueError("ME2B does not support Compose")
-            if config.get("gpus", 0):
-                raise ValueError("GPU task templates are not supported")
-            inherited = (
-                shared
-                if shared and (task / "environment/Dockerfile").read_text().startswith(shared["dockerfile_prefix"])
-                else None
-            )
-            effective_base = inherited["alias"] if inherited else args.base
-            installed = {"base_install.sh": inherited["script_sha256"]} if inherited else {}
+            recipe = task_recipe(task, args.base, shared)
+            digest, _, inherited, effective_base, _ = recipe
             if report_path.exists():
                 previous = json.loads(report_path.read_text())
                 if (
@@ -150,38 +203,12 @@ def build(args):
                     and previous.get("shared_base_template") == (inherited["template"] if inherited else None)
                 ):
                     return previous
-            builder, info = source_template(
-                task,
-                effective_base,
-                base_env=base_env,
-                persist_tmp_scripts=True,
-                run_env=run_env,
-                installed_scripts=installed,
-            )
             build_digest = hashlib.sha256(
                 json.dumps([digest, effective_base, run_env], sort_keys=True).encode()
             ).hexdigest()
             alias = f"tmax-{build_digest[:24]}" if run_env else f"tmax-{digest[:24]}"
-            with (args.output / f"{task.name}.log").open("w") as log:
-                result = cached_build(
-                    builder,
-                    attempts=args.attempts,
-                    alias=alias,
-                    api_key=key,
-                    cpu_count=config.get("cpus", 1),
-                    memory_mb=config.get("memory_mb", 2048),
-                    on_build_logs=lambda entry: (log.write(str(entry) + "\n"), log.flush()),
-                )
-            report.update(
-                info,
-                status="success",
-                template=result.template_id,
-                task_sha256=digest,
-                docker_image=config.get("docker_image"),
-                alias=alias,
-                cpus=config.get("cpus", 1),
-                memory_mb=config.get("memory_mb", 2048),
-                shared_base_template=inherited["template"] if inherited else None,
+            report = build_task(
+                task, recipe, base_env, run_env, alias, key, args.attempts, args.output / f"{task.name}.log"
             )
         except Exception as exc:
             report["error"] = f"{type(exc).__name__}: {exc}"

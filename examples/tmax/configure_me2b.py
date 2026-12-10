@@ -13,11 +13,12 @@ def configure(args):
     repo = Path(__file__).resolve().parents[2]
     root = args.data_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
+    default_map = root / "templates.json" if args.pool_capacity else Path("data/tmax_me2b/templates/templates.json")
     settings = {
         "python": str((repo / ".venv-harbor/bin/python").absolute()),
         "repo_dir": str(repo),
         "api_key_file": str(args.api_key_file.resolve()),
-        "template_map": str(args.template_map.resolve()),
+        "template_map": str((args.template_map or default_map).resolve()),
         "allow_adapted_environment": True,
         "command_timeout": 60,
         "output_chars": 8192,
@@ -41,6 +42,18 @@ def configure(args):
     )
     if args.sandbox_env:
         settings["persistent_env"] = json.loads(args.sandbox_env.read_text())
+    if args.pool_capacity:
+        shared = args.shared_base or root.parent / "shared-base/manifest.json"
+        if args.shared_base and not shared.is_file():
+            raise ValueError(f"Missing shared base manifest: {shared}")
+        settings["template_pool"] = {
+            "capacity": args.pool_capacity,
+            "workers": args.pool_workers,
+            "wait_timeout": args.pool_wait_timeout,
+            "base": args.base,
+            "shared_base": str(shared.resolve()) if shared.is_file() else None,
+            "manifest": str(root / "manifest.json"),
+        }
     config = [
         {
             "name": "tmax",
@@ -60,12 +73,33 @@ def configure(args):
         "data": {"train_files": str(root / "train.parquet"), "val_files": [str(root / "valid.parquet")]},
         "actor_rollout_ref": {"rollout": {"agent": {"agent_loop_config_path": str(target)}}},
     }
+    if args.pool_capacity:
+        trainer["data"].update(
+            custom_cls={"path": "pkg://examples.tmax.pool_dataset", "name": "PooledTMaxDataset"},
+            pool_agent_config=str(target),
+            pool_log_dir="${tmax.sandbox.log_dir}",
+        )
     (root / "trainer.yaml").write_text(yaml.safe_dump(trainer, sort_keys=False))
     runtime = yaml.safe_load((repo / "verl/trainer/runtime_env.yaml").read_text())
     # The Harbor child accesses these assets by absolute shared paths.
     runtime.setdefault("excludes", []).extend([".venv-harbor/", "benchmark/"])
     (root / "runtime_env.yaml").write_text(yaml.safe_dump(runtime, sort_keys=False))
     print(target)
+
+
+def qualified_base(task, digest, entry, base, shared, env):
+    """Keep the original recipe even if a matching shared base became available later."""
+    inherited = shared if entry.get("shared_base_template") else None
+    if (
+        entry.get("status") != "success"
+        or entry.get("task_sha256") != digest
+        or entry.get("company_base") != (inherited["alias"] if inherited else base)
+        or entry.get("shared_base_template") != (inherited["template"] if inherited else None)
+        or entry.get("build_run_env", {}) != env
+        or (inherited and not (task / "environment/Dockerfile").read_text().startswith(inherited["dockerfile_prefix"]))
+    ):
+        raise ValueError(f"Pool recipe changed after qualification: {task}")
+    return inherited
 
 
 def preflight(path, train_batch_size=1):
@@ -99,12 +133,25 @@ def preflight(path, train_batch_size=1):
             raise ValueError("Training/validation data must contain exactly the fixed task subset")
         if set(mapping) != set(subset["tasks"]):
             raise ValueError("Template map must contain exactly the fixed task subset")
+    pool = config.get("template_pool")
+    if pool:
+        manifest = json.loads(Path(pool["manifest"]).read_text())
+        allowed = {r["task_sha256"]: r["task_dir"] for r in manifest["tasks"]}
+        shared = json.loads(Path(pool["shared_base"]).read_text()) if pool.get("shared_base") else None
+        if min(pool["capacity"], pool["workers"], pool["wait_timeout"]) < 1:
+            raise ValueError("Invalid template pool limits")
     for info in list(train.extra_info) + list(valid.extra_info):
         _, digest = inspect_task(info["task_dir"])
         entry = mapping.get(Path(info["task_dir"]).name, {})
         if digest != info["task_sha256"] or digest != entry.get("task_sha256") or not entry.get("template"):
             raise ValueError(f"Missing/stale task template: {info['task_dir']}")
-        if info.get("template") != entry["template"]:
+        if pool:
+            if allowed.get(digest) != info["task_dir"]:
+                raise ValueError(f"Pool manifest mismatch: {info['task_dir']}")
+            qualified_base(
+                Path(info["task_dir"]), digest, entry, pool["base"], shared, config.get("persistent_env", {})
+            )
+        elif info.get("template") != entry["template"]:
             raise ValueError(f"Template changed since qualification: {info['task_dir']}")
     subprocess.run(
         [
@@ -129,9 +176,14 @@ if __name__ == "__main__":
     parser.add_argument("--preflight", type=Path)
     parser.add_argument("--train-batch-size", type=int, default=1)
     parser.add_argument("--data-dir", type=Path, default=Path("data/tmax_me2b"))
-    parser.add_argument("--template-map", type=Path, default=Path("data/tmax_me2b/templates/templates.json"))
+    parser.add_argument("--template-map", type=Path)
     parser.add_argument("--api-key-file", type=Path, default=Path("output/tmax_me2b/api_key"))
     parser.add_argument("--sandbox-env", type=Path)
+    parser.add_argument("--pool-capacity", type=int, default=0, help="Maximum job-owned task templates, zero pins IDs")
+    parser.add_argument("--pool-workers", type=int, default=2)
+    parser.add_argument("--pool-wait-timeout", type=int, default=1800)
+    parser.add_argument("--base", default="ubuntu-22")
+    parser.add_argument("--shared-base", type=Path)
     parser.add_argument("--max-turns", type=int, default=32)
     parser.add_argument("--max-concurrent", type=int, default=4)
     args = parser.parse_args()
@@ -140,4 +192,6 @@ if __name__ == "__main__":
     else:
         if min(args.max_turns, args.max_concurrent) < 1:
             parser.error("turn and concurrency limits must be positive")
+        if args.pool_capacity < 0 or min(args.pool_workers, args.pool_wait_timeout) < 1:
+            parser.error("Invalid pool limits")
         configure(args)

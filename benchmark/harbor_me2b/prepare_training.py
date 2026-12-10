@@ -1,4 +1,4 @@
-"""Prepare a fixed, resumable subset of real TMax templates and verified training data."""
+"""Qualify a resumable TMax subset using pinned templates or a bounded template pool."""
 
 import argparse
 import fcntl
@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,10 +47,27 @@ def prepare(args):
     # Prevent duplicate submissions and racing manifest writes on resume.
     with (output / ".prepare.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(args, root, output)
+        pool = None
+        if args.pool_capacity:
+            from harbor_me2b.template_pool import Platform, TemplatePool
+
+            shared = output.parent / "shared-base/manifest.json"
+            platform = Platform(
+                output / "pool",
+                args.base,
+                shared if shared.exists() else None,
+                json.loads(args.sandbox_env.read_text()),
+                args.attempts,
+            )
+            pool = TemplatePool(platform, args.pool_capacity, args.workers)
+        try:
+            run(args, root, output, pool)
+        finally:
+            if pool:
+                pool.close()
 
 
-def run(args, root, output):
+def run(args, root, output, template_pool=None):
     repo = Path(__file__).resolve().parents[2]
     state_path = output / "preparation.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
@@ -59,6 +77,11 @@ def run(args, root, output):
         "base": args.base,
         "sandbox_env": json.loads(args.sandbox_env.read_text()),
     }
+    candidates_file = getattr(args, "candidates_file", None)
+    if candidates_file:
+        identity["candidates_sha256"] = hashlib.sha256(candidates_file.read_bytes()).hexdigest()
+    if template_pool:
+        identity["dynamic_templates"] = True
     if state and state["identity"] != identity:
         raise ValueError("Existing subset settings differ; use a separate output directory")
     state = state or {"identity": identity, "accepted": {}, "rejected": {}}
@@ -69,6 +92,24 @@ def run(args, root, output):
         # Prefer the common installed layer already built during the smoke test.
         # This is an initial training subset, not a representative benchmark sample.
         names.sort(key=lambda name: (not bool(inventory.get(name, {}).get("base_install_sha256")), name))
+    if candidates_file:
+        allowed = set(json.loads(candidates_file.read_text()))
+        names = [name for name in names if name in allowed]
+        if len(names) < args.count:
+            raise ValueError("Not enough candidate tasks for requested count")
+    seed_dir = getattr(args, "seed_subset", None)
+    if seed_dir and not state_path.exists():
+        seed = json.loads((seed_dir / "preparation.json").read_text())
+        for key in ("tasks_root", "base", "sandbox_env"):
+            if seed["identity"][key] != identity[key]:
+                raise ValueError(f"Previous qualification uses different {key}")
+        for name in sorted(set(names) & set(seed["accepted"])):
+            if len(state["accepted"]) >= args.count:
+                break
+            saved = seed["accepted"][name]
+            validate_pytest(saved["qualification"])
+            state["accepted"][name] = saved
+        print(f"Reusing {len(state['accepted'])} prior qualifications; checking asset hashes", flush=True)
     seen = set()
     for name, saved in state["accepted"].items():
         instruction, digest = inspect_task(root / name)
@@ -78,58 +119,68 @@ def run(args, root, output):
 
     def one(name):
         task = root / name
-        shared_base = output.parent / "shared-base/manifest.json"
-        build_dir = output.parent / ("builds-shared" if shared_base.exists() else "builds") / name
-        options = SimpleNamespace(
-            tasks_root=task,
-            output=build_dir,
-            base=args.base,
-            build_base=False,
-            workers=1,
-            attempts=args.attempts,
-            limit=1,
-            build_env=args.sandbox_env,
-            shared_base=shared_base,
-        )
         try:
-            build(options)
-            mapping = json.loads((build_dir / "templates.json").read_text())
-            # SDK async clients are process-global. Separate processes avoid sharing
-            # clients across worker threads and already-closed asyncio event loops.
-            report_path = build_dir / "qualification.json"
-            for _ in range(args.attempts):
-                with (build_dir / "qualification.log").open("a") as log:
-                    subprocess.run(
-                        [
-                            sys.executable,
-                            "-m",
-                            "examples.tmax.qualify",
-                            "--tasks-root",
-                            str(task),
-                            "--backend",
-                            "me2b",
-                            "--template-map",
-                            str(build_dir / "templates.json"),
-                            "--allow-adapted-environment",
-                            "--sandbox-env",
-                            str(args.sandbox_env),
-                            "--report",
-                            str(report_path),
-                            "--log-dir",
-                            str(repo / "output/tmax_me2b/qualification"),
-                        ],
-                        check=True,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        timeout=1800,
-                    )
-                report = json.loads(report_path.read_text())[str(task)]
-                if not report.get("error"):
-                    break
-            validate_pytest(report)
-            if report.get("oracle") not in (None, 1):
-                raise ValueError("Oracle did not pass")
-            return {"template": mapping[name], "qualification": report}
+            if template_pool:
+                build_dir = output / "qualification" / name
+                build_dir.mkdir(parents=True, exist_ok=True)
+                _, digest = inspect_task(task)
+                lease = template_pool.acquire(task, digest, timeout=1800)
+            else:
+                shared_base = output.parent / "shared-base/manifest.json"
+                build_dir = output.parent / ("builds-shared" if shared_base.exists() else "builds") / name
+                options = SimpleNamespace(
+                    tasks_root=task,
+                    output=build_dir,
+                    base=args.base,
+                    build_base=False,
+                    workers=1,
+                    attempts=args.attempts,
+                    limit=1,
+                    build_env=args.sandbox_env,
+                    shared_base=shared_base,
+                )
+                build(options)
+                lease = nullcontext(build_dir / "templates.json")
+            with lease as mapping_path:
+                mapping = json.loads(mapping_path.read_text())
+                # SDK async clients are process-global. Separate processes avoid sharing
+                # clients across worker threads and already-closed asyncio event loops.
+                report_path = build_dir / "qualification.json"
+                for _ in range(args.attempts):
+                    with (build_dir / "qualification.log").open("a") as log:
+                        subprocess.run(
+                            [
+                                sys.executable,
+                                "-m",
+                                "examples.tmax.qualify",
+                                "--tasks-root",
+                                str(task),
+                                "--backend",
+                                "me2b",
+                                "--template-map",
+                                str(mapping_path),
+                                "--allow-adapted-environment",
+                                "--sandbox-env",
+                                str(args.sandbox_env),
+                                "--report",
+                                str(report_path),
+                                "--log-dir",
+                                str(build_dir / "trials" if template_pool else repo / "output/tmax_me2b/qualification"),
+                            ],
+                            check=True,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            timeout=1800,
+                        )
+                    report = json.loads(report_path.read_text())[str(task)]
+                    if not report.get("error"):
+                        break
+                validate_pytest(report)
+                if report.get("oracle") not in (None, 1):
+                    raise ValueError("Oracle did not pass")
+                if template_pool:
+                    report.pop("template", None)
+                return {"template": mapping[name], "qualification": report}
         except (Exception, SystemExit) as exc:
             return {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -210,6 +261,16 @@ def run(args, root, output):
             str(args.sandbox_env),
             "--api-key-file",
             str(args.api_key_file),
+            "--base",
+            args.base,
+            "--pool-capacity",
+            str(args.pool_capacity),
+            "--max-turns",
+            str(args.max_turns),
+            "--max-concurrent",
+            str(args.max_concurrent),
+            "--pool-workers",
+            str(args.workers),
         ],
         check=True,
     )
@@ -221,11 +282,11 @@ def run(args, root, output):
             "--preflight",
             str(output / "agent_loop.yaml"),
             "--train-batch-size",
-            "32",
+            str(min(32, args.count - args.valid_size)),
         ],
         check=True,
     )
-    print(f"READY: {args.count} qualified templates; {output}", flush=True)
+    print(f"READY: {args.count} qualified tasks; {output}", flush=True)
 
 
 if __name__ == "__main__":
@@ -237,10 +298,21 @@ if __name__ == "__main__":
     parser.add_argument("--base", default="ubuntu-22")
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--valid-size", type=int, default=10)
+    parser.add_argument(
+        "--pool-capacity", type=int, default=0, help="Bound temporary templates during qualification and training"
+    )
+    parser.add_argument("--candidates-file", type=Path, help="JSON list of eligible task names")
+    parser.add_argument("--seed-subset", type=Path, help="Reuse verified, unchanged tasks from an earlier subset")
+    parser.add_argument("--max-turns", type=int, default=32)
+    parser.add_argument("--max-concurrent", type=int, default=4)
     parser.add_argument("--workers", type=int, default=3)
     parser.add_argument("--attempts", type=int, default=3)
     parser.add_argument("--max-candidates", type=int, default=400)
     args = parser.parse_args()
-    if args.count <= args.valid_size or min(args.valid_size, args.workers, args.attempts) < 1:
+    if (
+        args.pool_capacity < 0
+        or args.count <= args.valid_size
+        or min(args.valid_size, args.workers, args.attempts, args.max_turns, args.max_concurrent) < 1
+    ):
         parser.error("Require count > valid-size > 0 and positive workers/attempts")
     prepare(args)
