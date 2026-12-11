@@ -1778,6 +1778,9 @@ class PPOTrainer(ABC):
 
         # 1. read the fields required by the reward model from TransferQueue.
         fields = ["prompts", "responses", "raw_prompt"]
+        check_think_format = self.config.reward.get("reward_kwargs", {}).get("think_format_penalty", 0)
+        if check_think_format:
+            fields.append("response_mask")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
         prompt_lengths = data["prompts"].offsets().diff()
@@ -1807,6 +1810,8 @@ class PPOTrainer(ABC):
         )
 
         # 3. run the reward model (wakes/sleeps the reward model internally).
+        if check_think_format:
+            rm_input.batch["response_mask"] = data["response_mask"].to_padded_tensor(padding=0)
         rm_output = self.reward_loop_manager.compute_rm_score(rm_input)
 
         # 4. write rm_scores (and reward extra info) back to TransferQueue.
@@ -2343,6 +2348,19 @@ class PPOTrainer(ABC):
 
         non_tensor_batch = {"uid": np.array(data.pop("uid").tolist(), dtype=object)}
         extra_fields = data.pop("extra_fields").tolist()
+        if self.config.reward.get("reward_kwargs", {}).get("think_format_penalty", 0):
+            if self.reward_loop_manager.reward_loop_worker_handles is None:
+                format_data = tq.kv_batch_get(
+                    keys=batch.keys, partition_id=batch.partition_id, select_fields=["think_format_valid"]
+                )
+                format_valid = format_data["think_format_valid"].tolist()
+            else:
+                format_valid = [
+                    (extra or {}).get("reward_extra_info", {}).get("think_format_valid") for extra in extra_fields
+                ]
+            measured = [v for v, keep in zip(format_valid, non_padding_mask, strict=True) if keep and v is not None]
+            if measured:
+                metrics["reward/think_format_valid_ratio"] = float(np.mean(measured))
         # TMax records actual model turns separately from the two-sided
         # conversation count. Aggregate only trajectories that provide them.
         terminal_turns = [

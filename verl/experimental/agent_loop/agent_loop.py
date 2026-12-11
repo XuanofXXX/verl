@@ -1053,6 +1053,10 @@ class AgentLoopWorker:
                     "prompt_len": np.array([len(o.prompt_ids) for o in outputs]),
                     "response_len": np.array([len(o.response_ids) for o in outputs]),
                 }
+                if self.config.reward.get("reward_kwargs", {}).get("think_format_penalty", 0):
+                    batch["response_mask"] = torch.nn.utils.rnn.pad_sequence(
+                        [torch.tensor(o.response_mask, dtype=torch.bool) for o in outputs], batch_first=True
+                    )
 
                 data = DataProto(
                     batch=batch,

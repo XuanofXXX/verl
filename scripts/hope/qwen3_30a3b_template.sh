@@ -897,6 +897,9 @@ REF=(
 
 # ----- reward -----
 REWARD=()
+if [[ -n ${THINK_FORMAT_PENALTY:-} ]]; then
+    REWARD+=("+reward.reward_kwargs.think_format_penalty=${THINK_FORMAT_PENALTY}")
+fi
 soft_overlong_punishment=${SOFT_OVERLONG_PUNISHMENT:-false}
 if [[ ${soft_overlong_punishment,,} == true ]]; then
     # DAPO subtracts up to 1 reward point over the final quarter of the response budget.

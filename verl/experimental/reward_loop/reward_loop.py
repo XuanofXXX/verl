@@ -14,6 +14,7 @@
 
 import asyncio
 import logging
+import math
 import os
 
 import aiohttp
@@ -29,6 +30,7 @@ from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_
 from verl.utils import hf_tokenizer
 from verl.utils.fs import copy_to_local
 from verl.utils.ray_utils import get_event_loop
+from verl.utils.reward_score.think_format import valid_think_format
 
 from .reward_model import RewardModelManager
 
@@ -114,6 +116,9 @@ class RewardLoopWorker:
         """
         self.config = config
         self.reward_router_address = reward_router_address
+        self.think_format_penalty = float(config.reward.get("reward_kwargs", {}).get("think_format_penalty", 0))
+        if not math.isfinite(self.think_format_penalty) or self.think_format_penalty < 0:
+            raise ValueError("think_format_penalty must be finite and nonnegative")
         self._init_reward_fn()
         self.loop = get_event_loop()
 
@@ -143,16 +148,19 @@ class RewardLoopWorker:
         return outputs
 
     async def compute_score(self, data: DataProto) -> dict:
-        if self.config.reward.custom_reward_function.path is not None:
-            # directly use user-customized reward function
-            return await self.reward_manager.run_single(data)
+        if self.config.reward.reward_model.enable and self.config.reward.custom_reward_function.path is None:
+            result = await self.compute_score_disrm(data[-1:])
         else:
-            if self.config.reward.reward_model.enable:
-                # we assume the rm is disrm
-                # genrm must set custom_reward_function
-                return await self.compute_score_disrm(data[-1:])
-            else:
-                return await self.reward_manager.run_single(data)
+            result = await self.reward_manager.run_single(data)
+
+        if self.think_format_penalty:
+            valid = await self.loop.run_in_executor(None, valid_think_format, self.input_tokenizer, data[-1])
+            adjustment = 0.0 if valid else -self.think_format_penalty
+            info = result.setdefault("reward_extra_info", {})
+            info["think_format_valid"] = int(valid)
+            info["think_format_reward"] = adjustment
+            result["reward_score"] += adjustment
+        return result
 
     async def _post_request(self, payload: dict, endpoint: str, max_retries: int = 16):
         url = f"http://{self.reward_router_address}/{endpoint}"

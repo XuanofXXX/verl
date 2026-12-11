@@ -31,6 +31,7 @@ def test_v1_reward_uid_reaches_evaluator_logs(caplog, manager_cls):
         # replace only the Ray transport and model position-id helpers.
         cls = AgentLoopWorkerTQ.__ray_metadata__.modified_class
         worker = cls.__new__(cls)
+        worker.config = SimpleNamespace(reward={})
         worker.reward_loop_worker_handles = [SimpleNamespace(compute_score=SimpleNamespace(remote=manager.run_single))]
         worker._compute_multi_modal_inputs = lambda *args: None
         worker._get_mm_processor_kwargs = lambda *args: {}
