@@ -21,7 +21,7 @@ rollout n=8、actor PP=1、prompt=8192、response=40960。后者是所有模型�
 
 ```bash
 export PYTHONPATH="$PWD:$PWD/benchmark${PYTHONPATH:+:$PYTHONPATH}"
-export E2B_API_KEY_FILE="$PWD/output/tmax_me2b/api_key"
+export E2B_API_KEY_FILE="$PWD/../../.secrets/e2b_api_key"
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}localhost,127.0.0.1,.sankuai.com"
 export no_proxy="${no_proxy:+$no_proxy,}localhost,127.0.0.1,.sankuai.com"
 ```

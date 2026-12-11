@@ -294,7 +294,9 @@ if __name__ == "__main__":
     parser.add_argument("--tasks-root", type=Path, default=Path("data/tmax_tasks/TMax-15K-Harbor"))
     parser.add_argument("--output", type=Path, default=Path("data/tmax_me2b/subset100"))
     parser.add_argument("--sandbox-env", type=Path, default=Path("data/tmax_me2b/sandbox-env.json"))
-    parser.add_argument("--api-key-file", type=Path, default=Path("output/tmax_me2b/api_key"))
+    parser.add_argument(
+        "--api-key-file", type=Path, default=Path(os.environ.get("E2B_API_KEY_FILE") or "../../.secrets/e2b_api_key")
+    )
     parser.add_argument("--base", default="ubuntu-22")
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--valid-size", type=int, default=10)

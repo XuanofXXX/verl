@@ -941,7 +941,7 @@ if [[ "${TRAINER_MODE}" == "separate_async" ]]; then
     fi
     PARAMETER_SYNC_STEP=${PARAMETER_SYNC_STEP:-$((train_batch_size / ppo_mini_batch_size))}
     echo "separate_async: actor=${ACTOR_NNODES}x8 rollout=${ROLLOUT_NNODES}x8 batch=${train_batch_size}x${rollout_n} sync_step=${PARAMETER_SYNC_STEP}"
-    nixl_site="$VERL_DIR/output/checkpoint_backend_bench_env/nixl1.5.2-mooncake0.3.14-kimi0.4.3rc0/site"
+    nixl_site="${VERL_NIXL_SITE:-$VERL_DIR/verl_workspace/envs/nixl1.5.2-mooncake0.3.14-kimi0.4.3rc0/site}"
     export PYTHONPATH="$nixl_site${PYTHONPATH:+:$PYTHONPATH}" 
     EXTRA+=(
         "trainer.nnodes=${ACTOR_NNODES}"

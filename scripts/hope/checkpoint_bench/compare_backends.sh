@@ -5,7 +5,7 @@ set -euo pipefail
 repo=${VERL_DIR:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl}
 cd "$repo"
 source .venv/bin/activate
-deps=${CHECKPOINT_BENCH_DEPS:-$repo/output/checkpoint_backend_bench_env/nixl1.5.2-mooncake0.3.14-kimi0.4.3rc0/site}
+deps=${CHECKPOINT_BENCH_DEPS:-$repo/verl_workspace/envs/nixl1.5.2-mooncake0.3.14-kimi0.4.3rc0/site}
 export PYTHONPATH="$deps:$repo${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 RAY_USAGE_STATS_ENABLED=0 NCCL_CUMEM_HOST_ENABLE=0
 export LD_LIBRARY_PATH="/usr/local/conda/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

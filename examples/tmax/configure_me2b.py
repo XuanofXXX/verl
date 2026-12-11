@@ -177,7 +177,9 @@ if __name__ == "__main__":
     parser.add_argument("--train-batch-size", type=int, default=1)
     parser.add_argument("--data-dir", type=Path, default=Path("data/tmax_me2b"))
     parser.add_argument("--template-map", type=Path)
-    parser.add_argument("--api-key-file", type=Path, default=Path("output/tmax_me2b/api_key"))
+    parser.add_argument(
+        "--api-key-file", type=Path, default=Path(os.environ.get("E2B_API_KEY_FILE") or "../../.secrets/e2b_api_key")
+    )
     parser.add_argument("--sandbox-env", type=Path)
     parser.add_argument("--pool-capacity", type=int, default=0, help="Maximum job-owned task templates, zero pins IDs")
     parser.add_argument("--pool-workers", type=int, default=2)

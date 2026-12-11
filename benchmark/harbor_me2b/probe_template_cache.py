@@ -190,7 +190,9 @@ def probe(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--api-key-file", type=Path, default=Path("output/tmax_me2b/api_key"))
+    parser.add_argument(
+        "--api-key-file", type=Path, default=Path(os.environ.get("E2B_API_KEY_FILE") or "../../.secrets/e2b_api_key")
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("output/efe/cache_probe"))
 
     def interrupted(signum, frame):
