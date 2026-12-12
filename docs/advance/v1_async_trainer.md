@@ -54,7 +54,8 @@ For example, a train batch of 64 with a PPO mini-batch of 16 requires `parameter
 Set `trainer.v1.initial_rollout_cache_dir` to a shared directory to cache training
 responses on the first step of a fresh run. The default is `null`. Keep
 `skip.rollout_tq.enable=false` so the trainer submits its full warmup window.
-For the Qwen3.5 Math and Code scripts, set `ENABLE_INITIAL_ROLLOUT_CACHE=true`.
+The Qwen3.5 Math and Code scripts enable this cache by default. Set
+`ENABLE_INITIAL_ROLLOUT_CACHE=false` or `0` to disable it.
 The scripts use `$VERL_DIR/.cache/initial_rollout` unless you set
 `INITIAL_ROLLOUT_CACHE_DIR`.
 

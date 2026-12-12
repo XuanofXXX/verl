@@ -147,6 +147,9 @@ if [[ $ROUTING_REPLAY_MODE == R3 ]]; then
 fi
 
 ########## Rollout ##########
+if [[ $DATA == math || $DATA == code ]]; then
+    ENABLE_INITIAL_ROLLOUT_CACHE=${ENABLE_INITIAL_ROLLOUT_CACHE:-true}
+fi
 if [[ ${ENABLE_INITIAL_ROLLOUT_CACHE:-false} == true || ${ENABLE_INITIAL_ROLLOUT_CACHE:-0} == 1 ]]; then
     cache_dir=${INITIAL_ROLLOUT_CACHE_DIR:-"$VERL_DIR/.cache/initial_rollout"}
     scenario_args+=("trainer.v1.initial_rollout_cache_dir='${cache_dir}'")
