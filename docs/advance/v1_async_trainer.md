@@ -1,6 +1,6 @@
 # V1 Async Trainer
 
-Last updated: 09/21/2026.
+Last updated: 12/12/2026.
 
 The V1 trainer provides two asynchronous PPO training modes under the standard `verl.trainer.main_ppo` entry point:
 
@@ -48,6 +48,32 @@ data.train_batch_size
 ```
 
 For example, a train batch of 64 with a PPO mini-batch of 16 requires `parameter_sync_step=4`.
+
+## Reuse initial rollouts across runs
+
+Set `trainer.v1.initial_rollout_cache_dir` to a shared directory to cache training
+responses on the first step of a fresh run. The default is `null`. Keep
+`skip.rollout_tq.enable=false` so the trainer submits its full warmup window.
+For the Qwen3.5 Math and Code scripts, set `ENABLE_INITIAL_ROLLOUT_CACHE=true`.
+The scripts use `$VERL_DIR/.cache/initial_rollout` unless you set
+`INITIAL_ROLLOUT_CACHE_DIR`.
+
+Workers look up each session of a prompt independently, including warmup and
+filter refills. A missing or unreadable entry goes through normal generation.
+Only text responses from `single_turn_agent` and `codecontests_tool_agent` whose
+first and last weight versions are both zero can populate the cache. Validation
+and checkpoint resumes bypass it. Hits reuse tokens, masks, log probabilities,
+tool responses and expert routes. Scoring and actor computations run as usual.
+Worker logs report `hits`, `misses` and `saved` for each prompt.
+
+The directory fingerprint covers local model and tokenizer files (paths, sizes
+and modification times), the Megatron checkpoint when enabled, and inference
+settings. Prompt content, tool inputs, sampling parameters and group size select
+the entry. Experiment names and optimizer settings do not affect reuse. Use a
+fresh root if you change tool implementations or replace weights while preserving
+file metadata. Reused responses make experiments statistically dependent.
+Expert routes can occupy tens of GB per warmup window. There is no automatic
+eviction.
 
 ## Partial Rollout and Staleness
 

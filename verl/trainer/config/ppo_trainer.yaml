@@ -248,6 +248,8 @@ trainer:
 
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync
+    # Shared directory for fresh-start training trajectories. Null disables the cache.
+    initial_rollout_cache_dir: null
     logprob_decomposition_sample_fraction: 0.125
 
     # Redistribute the Actor batch across DP ranks to balance the sampled R3 native probe.

@@ -83,6 +83,7 @@ from verl.trainer.ppo.utils import (
     need_reference_policy,
     need_teacher_policy,
 )
+from verl.trainer.ppo.v1.initial_rollout_cache import initial_cache_directory
 from verl.trainer.ppo.v1.math_curriculum import MathCurriculum
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
 from verl.trainer.ppo.v1.utils import MetricsAggregator, compute_advantage_for_multi_trajectories
@@ -452,6 +453,7 @@ class PPOTrainer(ABC):
         # sleep all replicas to load checkpoint
         self.checkpoint_manager.sleep_replicas()
         self._load_checkpoint()
+        self._initial_cache_dir = None if self._resumed else initial_cache_directory(self.config)
 
         logger.info("all initialize finished, ready to fit")
 
@@ -1034,6 +1036,7 @@ class PPOTrainer(ABC):
 
     def _load_checkpoint(self):
         self.global_steps = 0
+        self._resumed = False
 
         # 1. find latest checkpoint folder
         if self.config.trainer.resume_mode == "disable":
@@ -1059,6 +1062,7 @@ class PPOTrainer(ABC):
 
         # set global step
         self.global_steps = int(global_step_folder.split("global_step_")[-1])
+        self._resumed = True
         logger.info(f"Resuming from {global_step_folder}, setting global step to {self.global_steps}")
 
         # 2. load actor checkpoint
@@ -1746,6 +1750,9 @@ class PPOTrainer(ABC):
         else:
             tq.kv_batch_put(keys=list(batch["uid"]), partition_id="train", tags=tags)
 
+        # Dispatch only, never persist cache eligibility in a TQ checkpoint.
+        if self.global_steps == 1 and getattr(self, "_initial_cache_dir", None):
+            tu.assign_non_tensor_data(batch, "__initial_cache_dir__", self._initial_cache_dir)
         if behind_validation:
             # Dispatch-only priority. Restarts reissue these as ordinary training prompts.
             # Keep IDs distinct across outstanding batches even with deterministic request IDs.

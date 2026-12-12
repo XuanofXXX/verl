@@ -991,6 +991,7 @@ trainer:
   use_v1: true
   v1:
     trainer_mode: sync
+    initial_rollout_cache_dir: null
     logprob_decomposition_sample_fraction: 0.125
     r3_balance_sampled_rows: true
     sync: {}

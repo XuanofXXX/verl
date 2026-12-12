@@ -676,6 +676,7 @@ class AgentLoopWorker:
         *,
         agent_name: str,
         trace: bool = True,
+        generation_cache=None,
         **kwargs,
     ) -> _InternalAgentLoopOutput:
         with rollout_trace_attr(
@@ -702,7 +703,10 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
                 tools=ToolListWrap(self.tools),
             )
-            output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            if generation_cache is None:
+                output = await agent_loop.run(sampling_params, **kwargs)
+            else:
+                output = await generation_cache.run(agent_loop, sampling_params, **kwargs)
             return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
 
     def _pad_token_ids(

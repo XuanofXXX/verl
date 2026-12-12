@@ -147,6 +147,10 @@ if [[ $ROUTING_REPLAY_MODE == R3 ]]; then
 fi
 
 ########## Rollout ##########
+if [[ ${ENABLE_INITIAL_ROLLOUT_CACHE:-false} == true || ${ENABLE_INITIAL_ROLLOUT_CACHE:-0} == 1 ]]; then
+    cache_dir=${INITIAL_ROLLOUT_CACHE_DIR:-"$VERL_DIR/.cache/initial_rollout"}
+    scenario_args+=("trainer.v1.initial_rollout_cache_dir='${cache_dir}'")
+fi
 export ENABLE_THINKING=${ENABLE_THINKING:-true}
 export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
 export MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-16384}

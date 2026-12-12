@@ -36,6 +36,7 @@ from verl.trainer.ppo.metric_utils import (
     compute_per_trajectory_moe_load_counts,
     infer_rollout_moe_num_experts,
 )
+from verl.trainer.ppo.v1.initial_rollout_cache import PromptCache
 from verl.utils.ray_utils import auto_await
 from verl.utils.tensordict_utils import assign_non_tensor_stack, list_of_dict_to_tensordict
 from verl.utils.transferqueue_notify import require_data_update_ack
@@ -62,6 +63,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         tq.init()
         require_data_update_ack(tq.get_client().storage_manager)
         self.background_tasks = set()
+        self._cache_io = asyncio.Semaphore(2)
 
     async def generate_sequences(self, batch: TensorDict) -> None:
         """Spawn agent loop for each sample in the batch without waiting for the results."""
@@ -126,11 +128,21 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if not trajectory["validate"] and not do_sample:
                 apply_greedy_sampling_params(run_sampling_params)
 
+            cache_dir = prompt.pop("__initial_cache_dir__", None)
+            cache = None
+            if cache_dir and partition_id == "train" and prompt["global_steps"] == 1:
+                cache = PromptCache.create(cache_dir, prompt, run_sampling_params, n, config, self._cache_io)
+
             tasks = []
             for i in range(n):
                 task = asyncio.create_task(
                     self._run_agent_loop(
-                        run_sampling_params, trajectory=trajectory, trace=trace, session_id=i, **prompt
+                        run_sampling_params,
+                        trajectory=trajectory,
+                        trace=trace,
+                        session_id=i,
+                        generation_cache=cache,
+                        **prompt,
                     )
                 )
                 tasks.append(task)
@@ -138,6 +150,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             # Publish a terminal status only after every session settles, so no sibling can write after
             # ReplayBuffer clears a failed group.
             session_errors = await _settle_session_tasks(tasks)
+            if cache is not None:
+                logger.info(
+                    "Initial rollout cache uid=%s hits=%d misses=%d saved=%d",
+                    uid,
+                    cache.hits,
+                    n - cache.hits,
+                    cache.saved,
+                )
             if session_errors:
                 for error in session_errors:
                     logger.error(
