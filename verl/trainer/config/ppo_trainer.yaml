@@ -250,6 +250,9 @@ trainer:
     trainer_mode: sync
     logprob_decomposition_sample_fraction: 0.125
 
+    # Redistribute the Actor batch across DP ranks to balance the sampled R3 native probe.
+    r3_balance_sampled_rows: true
+
     # Synchronous PPO trainer
     sync: {}
 

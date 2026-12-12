@@ -2276,6 +2276,10 @@ class PPOTrainer(ABC):
             # Reuse the actual training path as a and u. Keep its DP dispatch and shuffle intact.
             return
 
+        # Keep the old-log-prob DP assignment and row order, without disabling the sampled native probe.
+        if not self.config.trainer.v1.get("r3_balance_sampled_rows", True):
+            return
+
         # Changing DP ownership across multiple optimizer batches would change
         # which examples see each weight version, especially with local shuffle.
         if len(batch.keys) != batch.extra_info["mini_batch_size"]:

@@ -845,7 +845,8 @@ def test_v1_hybrid_bypass_uses_rollout_anchor_without_actor_inference():
 
 
 @pytest.mark.parametrize("dp_size,prompts", [(4, 8), (6, 9)])
-def test_balanced_native_dispatch_preserves_keys_and_optimizer_batch(dp_size, prompts):
+@pytest.mark.parametrize("rebalance", [True, False])
+def test_sampled_native_dispatch_preserves_keys_and_optimizer_batch(dp_size, prompts, rebalance):
     from transfer_queue import KVBatchMeta
 
     from verl.trainer.ppo.logprob_decomposition import sample_decomposition_sessions
@@ -860,6 +861,8 @@ def test_balanced_native_dispatch_preserves_keys_and_optimizer_batch(dp_size, pr
             "logprob_decomposition_sample_fraction": 0.125,
         },
     }
+    if not rebalance:
+        cfg.trainer.v1.r3_balance_sampled_rows = False
     cfg.actor_rollout_ref.actor.ppo_mini_batch_size = prompts
     cfg.actor_rollout_ref.rollout.n = 16
     mapping = [dp for dp in range(dp_size) for _ in range(4)]
@@ -883,7 +886,14 @@ def test_balanced_native_dispatch_preserves_keys_and_optimizer_batch(dp_size, pr
     assert batch.keys == keys and "r3_balance_label" not in batch.extra_info
     assert sorted(dispatch.keys) == sorted(keys)
     assert all(keys[tag["row"]] == key for key, tag in zip(dispatch.keys, dispatch.tags, strict=True))
+    assert dispatch.extra_info["r3_preupdate"] and dispatch.extra_info["r3_anchor_version"] == 0
     chunks = dispatch.chunk(dp_size)
+    if not rebalance:
+        assert "r3_balance_label" not in dispatch.extra_info
+        for old, new in zip(batch.chunk(dp_size), chunks, strict=True):
+            assert new.keys == old.keys
+            assert new.tags == old.tags
+        return
     counts = [len(selected.intersection(chunk.keys)) for chunk in chunks]
     assert counts == [2 * prompts // dp_size] * dp_size
     assert [sum(counts[i : i + 2]) for i in range(0, dp_size, 2)] == ([8, 8] if dp_size == 4 else [6, 6, 6])
