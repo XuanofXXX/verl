@@ -357,13 +357,12 @@ def test_checkpoint_backward_suspends_observation():
 
 
 @pytest.mark.parametrize("cp_size", [1, 8])
-@pytest.mark.parametrize("mode", ["R3", "R2"])
+@pytest.mark.parametrize("mode", ["R3", "R2", "R2.5"])
 @pytest.mark.parametrize("observe", [False, True])
 def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_config, cp_size, mode, observe):
     """Execute V1's real forward_step up to dispatch, without GPU model execution.
 
-    Token collectives are identities here: CP values check that the layer fix is
-    independent of parallelism, not distributed numerical equivalence.
+    Simulate alignment padding without distributed collectives.
     """
     import ast
     from pathlib import Path
@@ -387,9 +386,15 @@ def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_c
     )
     baseline = nested([torch.arange(1, 24).view(1, 23, 1).expand(n, 23, 2).clone() for n in (4, 3)])
     probs = nested([part.float() / 100 for part in baseline.unbind()])
-    monkeypatch.setattr(
-        router_replay_utils, "preprocess_thd_engine", lambda x, **kwargs: (x.values().unsqueeze(0), None, None)
-    )
+
+    def pack(x, **kwargs):
+        values = x.values()
+        if cp_size > 1:
+            # Model one zero-filled alignment row after the last real token.
+            values = torch.cat([values, torch.zeros_like(values[:1])])
+        return values.unsqueeze(0), None, None
+
+    monkeypatch.setattr(router_replay_utils, "preprocess_thd_engine", pack)
     helper = router_replay_utils.RouterReplayHelper
     monkeypatch.setattr(helper, "is_replay_backward_action", lambda *args, **kwargs: False)
     monkeypatch.setattr(helper, "is_replay_forward_action", lambda *args, **kwargs: not observe)
@@ -410,7 +415,8 @@ def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_c
     forward = next(node for node in engine.body if isinstance(node, ast.FunctionDef) and node.name == "forward_step")
     namespace = {
         "get_device_id": lambda: "cpu",
-        "tu": SimpleNamespace(get_non_tensor_data=lambda data, key, default=None: default),
+        "torch": torch,
+        "tu": SimpleNamespace(get_non_tensor_data=lambda data, key, default=None: data.get(key, default)),
         "DatasetPadMode": SimpleNamespace(NO_PADDING="no_padding"),
         "unwrap_model": lambda model: model,
         "RouterReplayHelper": helper,
@@ -425,6 +431,8 @@ def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_c
             return self
 
     batch = Batch(temperature=1.0, response_mask=torch.ones(2, 2, dtype=torch.bool))
+    if mode == "R2.5":
+        batch.update(replay_locked_old=True, r25_old_experts=routes)
     owner = SimpleNamespace(
         engine_config=SimpleNamespace(
             use_fused_kernels=False,
@@ -443,7 +451,7 @@ def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_c
             attention_mask=None,
             multi_modal_inputs=None,
             loss_mask=batch["response_mask"],
-            routed_experts=routes,
+            routed_experts=None if mode == "R2.5" else routes,
             old_router_probs=probs,
             old_native_experts=baseline,
         ),
@@ -452,12 +460,16 @@ def test_v1_ling_forward_routes_logical_layers_to_physical_moe(monkeypatch, tf_c
         namespace["forward_step"](owner, iter([batch]), model, None, None)
     for logical, router in zip(logical_layers, _routers(model), strict=True):
         expected = torch.full((7, 2), logical, dtype=torch.long)
+        expected_mask = torch.ones(7, dtype=torch.bool)
         if mode == "R3":
             expected[3] = 0  # Missing final route; replay mask excludes it.
-            assert not router.target_replay_mask[3]
-        torch.testing.assert_close(router.target_topk_idx, expected)
-        torch.testing.assert_close(router.target_topk_probs, torch.full((7, 2), logical / 100))
-        torch.testing.assert_close(router.native_baseline_idx, torch.full((7, 2), logical, dtype=torch.long))
+            expected_mask[[3, 6]] = False
+        if cp_size > 1:
+            expected_mask = torch.cat([expected_mask, torch.tensor([False])])
+        torch.testing.assert_close(router.target_replay_mask, expected_mask)
+        torch.testing.assert_close(router.target_topk_idx[:7], expected)
+        torch.testing.assert_close(router.target_topk_probs[:7], torch.full((7, 2), logical / 100))
+        torch.testing.assert_close(router.native_baseline_idx[:7], torch.full((7, 2), logical, dtype=torch.long))
     # Conversion must not mutate routes stored in the replay buffer.
     assert routes.unbind()[0].shape[1] == (24 if mode == "R3" else 23)
 

@@ -1935,8 +1935,11 @@ class MegatronEngineWithLMHead(MegatronEngine):
                     "router_replay REPLAY: micro_batch has no routed_experts. "
                     "R2 compute_log_prob must record and preserve routes before actor update."
                 )
-            replay_mask = None
-            if replay_cfg.mode != "R2" and not replay_locked:
+            if replay_cfg.mode == "R2" or replay_locked:
+                # Old captured every real row, including the final token. Packing zero-pads
+                # this mask alongside the IDs so alignment rows fall back to native routing.
+                replay_mask = torch.ones_like(input_ids, dtype=torch.bool)
+            else:
                 layers_topk_idx = align_r3_router_replay_data(
                     layers_topk_idx,
                     input_ids,
