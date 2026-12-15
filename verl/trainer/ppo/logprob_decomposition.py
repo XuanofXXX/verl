@@ -349,6 +349,14 @@ def _add_token_flips(sums, cfg, native_log_ratio, b, c, d, advantage, native_wei
     sums["coeff_delta_l1"] += (replay - native).abs().sum().item()
 
 
+def _direction_sums():
+    return {
+        f"r3_logprob/direction/{side}/{key}": 0.0
+        for side in ("positive", "negative")
+        for key in ("rows", "sum_update", "reward_aligned")
+    }
+
+
 @torch.no_grad()
 def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_replay=None):
     """Score the actual train/old paths. The optional native probe is a separate R3 diagnostic."""
@@ -382,8 +390,9 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
     flip = tu.get_non_tensor_data(data, "token_flip_config", None) if diagnostic_replay is not None else None
     if "router_shift_weights" in data or "routing_regret_weights" in data:
         flip = None
+    advantages = data["advantages"].cpu().unbind() if "advantages" in data else None
+    direction = _direction_sums() if advantages is not None else {}
     if flip is not None:
-        advantages = data["advantages"].cpu().unbind()
         weights = data["rollout_is_weights"].cpu().unbind()
         flip_sums = dict.fromkeys(_FLIP_SUMS, 0)
     for i, (mask, real) in enumerate(zip(masks.unbind(), data["r3_real"].cpu().tolist(), strict=True)):
@@ -398,11 +407,24 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
         if not indices.numel():
             continue
         a = training[i].index_select(0, indices)
-        training_log_ratios.append(a.double() - training_old[i].index_select(0, indices).double())
+        actual_old = training_old[i].index_select(0, indices).double()
+        training_log_ratios.append(a.double() - actual_old)
         a = a.float()
         b = a if diagnostic_replay is None else replay[i].index_select(0, indices).float()
         d = rollout[i].index_select(0, indices).float()
         terms["replay_residual"].append(b - d)
+        if advantages is not None:
+            # Per output, compare reward-signed historical drift with the change
+            # already made by earlier updates. Use the training old, never the diagnostic replay.
+            adv = advantages[i].index_select(0, indices).double()
+            history = (adv * (actual_old - d.double())).mean().item()
+            update = (adv * training_log_ratios[-1]).mean().item()
+            if history and math.isfinite(history) and math.isfinite(update):
+                side = "positive" if history > 0 else "negative"
+                prefix = f"r3_logprob/direction/{side}/"
+                direction[prefix + "rows"] += 1
+                direction[prefix + "sum_update"] += update
+                direction[prefix + "reward_aligned"] += int(update > 0)
         group = groups[i] if record_system else None
         if group is not None or sampled[i] or flip is not None:
             c = old[i].index_select(0, indices).float()
@@ -429,7 +451,7 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
                 terms["total"].append(a - d)
                 sampled_system.append(system)
 
-    metrics = {}
+    metrics = direction
     if flip is not None:
         metrics.update({f"token_flip/{key}": value for key, value in flip_sums.items()})
     empty64 = torch.empty(0, dtype=torch.float64)
@@ -459,6 +481,13 @@ def aggregate_logprob_decomposition_metrics(metric_values: dict[str, list[float]
         return {}
 
     pooled = {}
+    if "r3_logprob/direction/positive/rows" in metric_values:
+        pooled.update({key: sum(metric_values[key]) for key in _direction_sums()})
+        for side in ("positive", "negative"):
+            prefix = f"r3_logprob/direction/{side}/"
+            if count := pooled[prefix + "rows"]:
+                pooled[prefix + "mean_update"] = pooled[prefix + "sum_update"] / count
+                pooled[prefix + "aligned_fraction"] = pooled[prefix + "reward_aligned"] / count
     if "token_flip/n_tokens" in metric_values:
         # Both DP and V1 local steps pass through here. Always recompute from additive statistics.
         sums = {key: sum(metric_values[f"token_flip/{key}"]) for key in _FLIP_SUMS}

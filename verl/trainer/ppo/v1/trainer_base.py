@@ -83,6 +83,7 @@ from verl.trainer.ppo.utils import (
     need_reference_policy,
     need_teacher_policy,
 )
+from verl.trainer.ppo.v1.advantage_staleness import collect_sessions, summarize_sessions
 from verl.trainer.ppo.v1.initial_rollout_cache import initial_cache_directory
 from verl.trainer.ppo.v1.math_curriculum import MathCurriculum
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY, ReplayBuffer, ReplayBufferAsync
@@ -678,16 +679,25 @@ class PPOTrainer(ABC):
         if self.precompute_old_log_probs:
             # Old log probs and routing fields live in TransferQueue. Only retain batch metadata here.
             local_batches = list(local_batches)
+        drift_sessions = []
         for trigger_idx, (batch, iter_metrics) in enumerate(local_batches):
             self.local_trigger_step = trigger_idx
             batch = self._update_local_batch(batch, iter_metrics, timing_raw)
             sample_count = sum(not tag.get("is_padding", False) for tag in batch.tags)
+            drift_sessions.extend(iter_metrics.pop("_drift_sessions", ()))
+            if self.parameter_sync_step > 1:
+                for key, value in iter_metrics.items():
+                    if key.startswith("r3_logprob/direction/"):
+                        suffix = key.removeprefix("r3_logprob/")
+                        metrics[f"adv_staleness/local_step/{trigger_idx}/{suffix}"] = value
             metrics_aggregator.add_step_metrics(iter_metrics, sample_count=sample_count)
             combined_keys.extend(batch.keys)
             combined_tags.extend(batch.tags)
             combined_partition_id = batch.partition_id
 
         metrics.update(metrics_aggregator.get_aggregated_metrics())
+        if drift_sessions:
+            metrics.update(summarize_sessions(drift_sessions, self.config.actor_rollout_ref.rollout.n))
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
 
     def _prepare_local_batch(
@@ -2132,6 +2142,14 @@ class PPOTrainer(ABC):
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
         )
+
+        if (
+            self.config.algorithm.adv_estimator == core_algos.AdvantageEstimator.GRPO
+            and not bypass_recomputing_logprobs
+            and "rollout_log_probs" in data.batch
+            and "old_log_probs" in data.batch
+        ):
+            metrics["_drift_sessions"] = collect_sessions(data.batch, batch.keys, batch.tags, self.global_steps - 1)
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
