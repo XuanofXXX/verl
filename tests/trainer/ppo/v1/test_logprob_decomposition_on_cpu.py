@@ -110,13 +110,18 @@ def test_missing_rollout_capture_is_rejected(field, value):
         logprob_decomposition_enabled(config)
 
 
-def test_bypass_rejected_and_interval_default_is_free():
+def test_bypass_requires_native_v1_and_interval_default_is_free():
     config = _config(3)
     assert not logprob_decomposition_enabled(config, 2)
     assert logprob_decomposition_enabled(config, 3)
     config.algorithm.rollout_correction.bypass_mode = True
     with pytest.raises(ValueError, match="bypass_mode=false"):
         logprob_decomposition_enabled(config)
+    with pytest.raises(ValueError, match="bypass_mode=false"):
+        logprob_decomposition_enabled(config, 3, v1=True)
+    config.actor_rollout_ref.actor.megatron.router_replay.mode = "disabled"
+    assert logprob_decomposition_enabled(config, 3, v1=True)
+    assert not logprob_decomposition_enabled(config, 2, v1=True)
     config.actor_rollout_ref.actor.megatron.router_replay.logprob_decomposition_interval = 0
     assert not logprob_decomposition_enabled(config)
     EngineRouterReplayConfig(mode="disabled", logprob_decomposition_interval=1)
@@ -791,7 +796,7 @@ def test_native_training_keeps_separate_anchor_and_dispatch_order(mode):
     worker = SimpleNamespace(actor=MagicMock())
     native, replay = _nested([[-1.0], [-2.0]]), _nested([[-3.0], [-4.0]])
     worker.actor.infer_batch.return_value = TensorDict({"log_probs": native}, batch_size=[2])
-    worker.actor._infer_diagnostic_replay.return_value = replay
+    worker.actor._infer_diagnostic_log_probs.return_value = replay
     output = compute(worker, data)
     torch.testing.assert_close(output["log_probs"].values(), native.values())
     torch.testing.assert_close(output["r3_old_replay_log_probs"].values(), replay.values())
@@ -1000,3 +1005,67 @@ def test_v1_actor_capture_selects_update_independently_of_decomposition(interval
         trainer.local_trigger_step = local
         PPOTrainer._update_actor(trainer, SimpleNamespace(extra_info={}), {})
         assert worker.update_actor.call_args.args[0].extra_info.get("actor_nsys_label") == expected
+
+
+def test_native_bypass_separates_diagnostic_anchors_from_ppo_denominator():
+    from transfer_queue import KVBatchMeta
+
+    config = _config()
+    config.actor_rollout_ref.actor.megatron.router_replay.mode = "disabled"
+    config.algorithm.rollout_correction.update(bypass_mode=True, rollout_is="token")
+    config.trainer = {"v1": {"logprob_decomposition_sample_fraction": 1.0}}
+    batch = KVBatchMeta(keys=["a_1_0"], tags=[{}], partition_id="train", fields=["response_mask"])
+    trainer = SimpleNamespace(
+        config=config,
+        global_steps=3,
+        parameter_sync_step=2,
+        local_trigger_step=1,
+        trainer_mode="separate_async",
+        actor_rollout_wg=MagicMock(),
+    )
+    rollout = _nested([[-9.0]])
+    with (
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_get", return_value={"rollout_log_probs": rollout}),
+        patch("verl.trainer.ppo.v1.trainer_base.tq.kv_batch_put") as put,
+    ):
+        PPOTrainer._compute_old_log_prob(trainer, batch, {})
+        assert put.call_args.kwargs["fields"]["old_log_probs"] is rollout
+        probe = trainer.actor_rollout_wg.compute_log_prob.call_args.args[0]
+        assert probe.extra_info["r3_collect_bypass_anchors"] and "routed_experts" in probe.fields
+        assert "r3_collect_bypass_anchors" not in batch.extra_info
+        PPOTrainer._prepare_logprob_decomposition(trainer, batch)
+        sampling = put.call_args.kwargs["fields"]
+
+    assert batch.extra_info["r3_bypass"] and "token_flip_config" not in batch.extra_info
+    assert {"old_log_probs", "r3_old_native_log_probs", "r3_old_replay_log_probs"} <= set(batch.fields)
+    compute = ActorRolloutRefWorker.compute_log_prob
+    while hasattr(compute, "__wrapped__"):
+        compute = compute.__wrapped__
+    from verl.workers.engine_workers import TrainingWorker
+
+    actor = object.__new__(TrainingWorker)
+    actor.device_name = "cpu"
+
+    def infer(probe, *, r3_response_only):
+        assert r3_response_only and not tu.get_non_tensor_data(probe, "compute_loss", True)
+        replay = tu.get_non_tensor_data(probe, "enable_routing_replay", None)
+        assert ("routed_experts" in probe) == replay
+        assert tu.get_non_tensor_data(probe, "logprob_decomposition_route", None) == ("replay" if replay else "native")
+        torch.rand(1)
+        return {"log_probs": _nested([[-7.0 if replay else -5.0]])}
+
+    actor._infer_batch = infer
+    inputs = TensorDict({"routed_experts": torch.zeros(1, 1)}, batch_size=[1])
+    tu.assign_non_tensor(inputs, r3_collect_bypass_anchors=True)
+    rng = torch.random.get_rng_state()
+    data = compute(SimpleNamespace(actor=actor), inputs)
+    assert torch.equal(rng, torch.random.get_rng_state())
+    assert set(data.keys()) == {"r3_old_native_log_probs", "r3_old_replay_log_probs"}
+    data.update(sampling)
+    data.update(dict(response_mask=_nested([[1.0]]), old_log_probs=rollout, rollout_log_probs=rollout))
+    tu.assign_non_tensor(data, r3_bypass=True)
+    metrics = preupdate_logprob_metrics(data, None, _nested([[-2.0, 0.0]]), diagnostic_replay=_nested([[-3.0]]))
+    expected = dict(routing=1, parameter=4, system=2, total=7, staleness_log_diff=3)
+    for key, value in expected.items():
+        assert metrics[f"r3_logprob/{key}/token/mean"] == value
+    assert data["old_log_probs"].values().item() == -9

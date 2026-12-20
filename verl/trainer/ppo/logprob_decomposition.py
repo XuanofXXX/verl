@@ -42,8 +42,8 @@ def logprob_decomposition_enabled(config, step: int | None = None, *, v1: bool =
     if not rollout.calculate_log_probs or not rollout.enable_rollout_routing_replay:
         raise ValueError("logprob decomposition requires rollout log probabilities and rollout routing capture")
     correction = config.algorithm.get("rollout_correction", {}) or {}
-    if correction.get("bypass_mode", False):
-        raise ValueError("logprob decomposition requires recomputed old_log_probs (bypass_mode=false)")
+    if correction.get("bypass_mode", False) and not (v1 and replay.mode == "disabled"):
+        raise ValueError("logprob decomposition requires bypass_mode=false except for native routing on V1")
     return step is None or step % interval == 0
 
 
@@ -279,7 +279,8 @@ def token_flip_config(config):
     correction = config.algorithm.get("rollout_correction") or {}
     threshold = correction.get("rollout_is_threshold", 2.0)
     if (
-        correction.get("rollout_is") != "token"
+        correction.get("bypass_mode", False)
+        or correction.get("rollout_is") != "token"
         or threshold is None
         or correction.get("rollout_is_batch_normalize", False)
         or correction.get("rollout_rs")
@@ -364,7 +365,10 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
     training = response_log_probs_cpu(training_log_probs, data).unbind()
     rollout = data["rollout_log_probs"].cpu().unbind()
     sampled = data["r3_sampled"].cpu().tolist()
-    training_old = data["old_log_probs"].cpu().unbind()
+    # Bypass PPO uses rollout scores for loss. Compare policies at the same cycle
+    # boundary as decoupled PPO, without substituting that denominator for the anchor.
+    old_key = "r3_old_native_log_probs" if tu.get_non_tensor_data(data, "r3_bypass", False) else "old_log_probs"
+    training_old = data[old_key].cpu().unbind()
     if diagnostic_replay is None:
         old = training_old
         native_rows = iter(native.unbind() if native is not None else ())
@@ -415,7 +419,7 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
         terms["replay_residual"].append(b - d)
         if advantages is not None:
             # Per output, compare reward-signed historical drift with the change
-            # already made by earlier updates. Use the training old, never the diagnostic replay.
+            # already made by earlier updates. Use the cycle-start policy on the training route.
             adv = advantages[i].index_select(0, indices).double()
             history = (adv * (actual_old - d.double())).mean().item()
             update = (adv * training_log_ratios[-1]).mean().item()

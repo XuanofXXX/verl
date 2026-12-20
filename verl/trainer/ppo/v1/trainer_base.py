@@ -1945,6 +1945,23 @@ class PPOTrainer(ABC):
                 "to cache old router probabilities."
             )
         if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+            if observe:
+                # Both response-only anchors go straight to TransferQueue. Never
+                # send expert maps to the driver or change the training denominator.
+                probe = copy(batch)
+                probe.extra_info = {
+                    **batch.extra_info,
+                    "temperature": self.config.actor_rollout_ref.rollout.temperature,
+                    "r3_collect_bypass_anchors": True,
+                    "tq_exclude_fields": [
+                        *batch.extra_info.get("tq_exclude_fields", ()),
+                        "sc_topk_ids",
+                        "sc_topk_logprobs",
+                    ],
+                }
+                if batch.fields is not None:
+                    probe.fields = list(dict.fromkeys([*batch.fields, "routed_experts"]))
+                self.actor_rollout_wg.compute_log_prob(probe)
             data = tq.kv_batch_get(
                 keys=batch.keys, partition_id=batch.partition_id, select_fields=["rollout_log_probs"]
             )
@@ -2295,6 +2312,10 @@ class PPOTrainer(ABC):
                 batch.fields.extend(["r3_old_replay_log_probs", "routed_experts"])
                 batch.fields = list(dict.fromkeys(batch.fields))
             batch.extra_info["r3_native_training"] = True
+            if (self.config.algorithm.get("rollout_correction") or {}).get("bypass_mode", False):
+                batch.extra_info["r3_bypass"] = True
+                if batch.fields is not None:
+                    batch.fields = list(dict.fromkeys([*batch.fields, "old_log_probs", "r3_old_native_log_probs"]))
             flip = token_flip_config(self.config)
             if flip is not None:
                 batch.extra_info["token_flip_config"] = flip

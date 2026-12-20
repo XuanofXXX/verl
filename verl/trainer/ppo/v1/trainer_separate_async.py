@@ -26,6 +26,7 @@ from transfer_queue import KVBatchMeta
 from verl.checkpoint_engine import CheckpointEngineManager
 from verl.experimental.separation.engine_workers import DetachActorWorker
 from verl.trainer.config import HybridRolloutSwitchConfig
+from verl.trainer.ppo.logprob_decomposition import logprob_decomposition_enabled
 from verl.trainer.ppo.utils import Role, need_reward_model
 from verl.trainer.ppo.v1.trainer_base import PPOTrainer, register_trainer
 from verl.utils.config import omega_conf_to_dataclass
@@ -208,7 +209,7 @@ class PPOTrainerSeparateAsync(PPOTrainer):
     def _compute_old_log_prob(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Version-aware old_log_probs computation for Decoupled PPO.
 
-        In bypass mode, delegates to the base class (copies rollout_log_probs directly).
+        Bypass only needs the cycle-start weights on diagnostic steps.
         Precomputed batches are scored before the first update. Interleaved updates
         use save_model_to_cpu / restore_model_from_cpu to preserve the same stable π_old.
 
@@ -217,20 +218,26 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         """
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-        if self.precompute_old_log_probs or bypass_recomputing_logprobs:
+        if self.precompute_old_log_probs or (
+            bypass_recomputing_logprobs and not logprob_decomposition_enabled(self.config, self.global_steps, v1=True)
+        ):
             # In precompute mode every old-policy forward precedes the first local update.
             return super()._compute_old_log_prob(batch, metrics)
 
         if self.local_trigger_step == 0:
-            self.actor_rollout_wg.save_model_to_cpu(0)
+            if self.parameter_sync_step > 1:
+                self.actor_rollout_wg.save_model_to_cpu(0)
             return super()._compute_old_log_prob(batch, metrics)
         else:
             self.actor_rollout_wg.save_model_to_cpu(self.local_trigger_step)
             self.actor_rollout_wg.restore_model_from_cpu(0)
-            result = super()._compute_old_log_prob(batch, metrics)
-            self.actor_rollout_wg.restore_model_from_cpu(self.local_trigger_step)
-            self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
-            return result
+            try:
+                return super()._compute_old_log_prob(batch, metrics)
+            finally:
+                self.actor_rollout_wg.restore_model_from_cpu(self.local_trigger_step)
+                self.actor_rollout_wg.clear_cpu_model(self.local_trigger_step)
+                if bypass_recomputing_logprobs and self.local_trigger_step == self.parameter_sync_step - 1:
+                    self.actor_rollout_wg.clear_cpu_model(0)
 
     def get_llm_client(self):
         # get server client from standalone rollout

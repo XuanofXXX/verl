@@ -358,8 +358,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 output = None
         return output
 
-    def _infer_diagnostic_replay(self, data):
-        """Score all rows on rollout routes without passing any training-only correction into inference."""
+    def _infer_diagnostic_log_probs(self, data, *, native=False):
+        """Score all rows on rollout routes or their native control, without training corrections."""
         if "routed_experts" not in data:
             raise ValueError("R3 diagnostics require captured rollout routed_experts")
         probe = data.exclude(
@@ -368,16 +368,19 @@ class TrainingWorker(Worker, DistProfilerExtension):
             "old_router_probs",
             "old_log_probs",
             "r3_old_replay_log_probs",
+            "r3_old_native_log_probs",
             "rollout_is_weights",
             "advantages",
             "sc_topk_ids",
             "sc_topk_logprobs",
         )
+        if native:
+            probe = probe.exclude("routed_experts")
         tu.assign_non_tensor(
             probe,
-            enable_routing_replay=True,
+            enable_routing_replay=not native,
             observe_routing_drift=False,
-            logprob_decomposition_route="replay",
+            logprob_decomposition_route="native" if native else "replay",
             compute_loss=False,
             calculate_entropy=False,
             calculate_sum_pi_squared=False,
@@ -463,7 +466,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         observe = tu.get_non_tensor_data(data, "r3_preupdate", False)
         native_training = observe and tu.get_non_tensor_data(data, "r3_native_training", False)
-        replay = self._infer_diagnostic_replay(data) if native_training else None
+        replay = self._infer_diagnostic_log_probs(data) if native_training else None
         if native_training and "r25_old_experts" in data:
             # Locked R2.5 only needs the rollout map for the probe. Avoid packing
             # and copying both full maps to the accelerator during training.
@@ -865,6 +868,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True, observe_drift=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
+        if tu.get_non_tensor_data(data, "r3_collect_bypass_anchors", False):
+            native = self.actor._infer_diagnostic_log_probs(data, native=True)
+            replay = self.actor._infer_diagnostic_log_probs(data)
+            if native is None:
+                return None
+            return tu.get_tensordict(
+                tensor_dict={"r3_old_native_log_probs": native, "r3_old_replay_log_probs": replay}
+            )
         diagnostic_route = tu.get_non_tensor_data(data, "logprob_decomposition_route", default=None)
         if diagnostic_route is not None:
             if diagnostic_route not in ("native", "replay"):
@@ -876,7 +887,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
         output = self.actor.infer_batch(data)
         if tu.get_non_tensor_data(data, "r3_collect_old_replay", False):
-            anchor = self.actor._infer_diagnostic_replay(data)
+            anchor = self.actor._infer_diagnostic_log_probs(data)
             if output is not None:
                 output["r3_old_replay_log_probs"] = anchor
 

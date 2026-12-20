@@ -33,8 +33,13 @@ from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrainerSeparateAsync
 
 
-@pytest.mark.parametrize("precompute,bypass", [(True, False), (False, False), (True, True)])
-def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass):
+@pytest.mark.parametrize(
+    "precompute,bypass,interval",
+    [(True, False, 1), (False, False, 1), (True, True, 0), (False, True, 1), (False, True, 2)],
+)
+def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass, interval):
+    observe = interval == 1
+    mode = "disabled" if bypass else "R3"
     overrides = [
         "trainer.v1.trainer_mode=separate_async",
         "trainer.v1.separate_async.hybrid_rollout.enable_switch=false",
@@ -43,10 +48,10 @@ def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass):
         "actor_rollout_ref.rollout.checkpoint_engine.backend=nccl",
         "data.train_batch_size=32",
         "actor_rollout_ref.actor.ppo_mini_batch_size=8",
-        "actor_rollout_ref.actor.megatron.router_replay.mode=R3",
+        f"actor_rollout_ref.actor.megatron.router_replay.mode={mode}",
         "actor_rollout_ref.rollout.enable_rollout_routing_replay=true",
         "actor_rollout_ref.rollout.calculate_log_probs=true",
-        f"actor_rollout_ref.actor.megatron.router_replay.logprob_decomposition_interval={int(not bypass)}",
+        f"actor_rollout_ref.actor.megatron.router_replay.logprob_decomposition_interval={interval}",
         f"algorithm.rollout_correction.bypass_mode={bypass}",
         "algorithm.adv_estimator=grpo",
     ]
@@ -82,7 +87,7 @@ def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass):
     def score(self, batch, metrics):
         i = self.local_trigger_step
         assert batch.keys == [keys[i]]
-        if not bypass:
+        if observe:
             assert version == 0
         metrics["batch_index"] = i
         events.append(("old", i))
@@ -119,12 +124,14 @@ def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass):
         assert f"step=1 trigger={i} target_groups=8 sample_s=" in msg and "after_sample_to_old_s=" in msg
 
     prepare = [[("sample", i), ("old", i)] for i in range(4)]
-    train = [[("update", i)] if bypass else [("diagnose", i), ("update", i)] for i in range(4)]
+    train = [[("update", i)] if not observe else [("diagnose", i), ("update", i)] for i in range(4)]
     stages = prepare + train if precompute and not bypass else [a + b for a, b in zip(prepare, train, strict=True)]
     assert events == [event for stage in stages for event in stage]
     assert batch.keys == keys and metrics["batch_index"] == 1.5
-    assert worker.save_model_to_cpu.call_count == (0 if precompute or bypass else 4)
-    assert worker.restore_model_from_cpu.call_count == (0 if precompute or bypass else 6)
+    assert worker.save_model_to_cpu.call_count == (0 if precompute or not observe else 4)
+    assert worker.restore_model_from_cpu.call_count == (0 if precompute or not observe else 6)
+    if bypass:
+        assert not snapshots
 
 
 def _make_trainer(
