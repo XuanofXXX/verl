@@ -1946,7 +1946,7 @@ class PPOTrainer(ABC):
             )
         if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
             if observe:
-                # Both response-only anchors go straight to TransferQueue. Never
+                # Response-only anchors go straight to TransferQueue. Never
                 # send expert maps to the driver or change the training denominator.
                 probe = copy(batch)
                 probe.extra_info = {
@@ -2307,15 +2307,20 @@ class PPOTrainer(ABC):
         if self.trainer_mode != "sync":
             batch.extra_info["r3_anchor_version"] = self.global_steps - 1
 
-        if self.config.actor_rollout_ref.actor.megatron.router_replay.mode in ("disabled", "R2.5"):
-            if batch.fields is not None:
-                batch.fields.extend(["r3_old_replay_log_probs", "routed_experts"])
-                batch.fields = list(dict.fromkeys(batch.fields))
+        native_training = self.config.actor_rollout_ref.actor.megatron.router_replay.mode in ("disabled", "R2.5")
+        bypass = (self.config.algorithm.get("rollout_correction") or {}).get("bypass_mode", False)
+        if bypass:
+            batch.extra_info["r3_bypass"] = True
+        if batch.fields is not None and (native_training or bypass):
+            required = ["r3_old_replay_log_probs", "routed_experts"]
+            if bypass:
+                required.append("old_log_probs")
+                if native_training:
+                    required.append("r3_old_native_log_probs")
+            batch.fields = list(dict.fromkeys([*batch.fields, *required]))
+
+        if native_training:
             batch.extra_info["r3_native_training"] = True
-            if (self.config.algorithm.get("rollout_correction") or {}).get("bypass_mode", False):
-                batch.extra_info["r3_bypass"] = True
-                if batch.fields is not None:
-                    batch.fields = list(dict.fromkeys([*batch.fields, "old_log_probs", "r3_old_native_log_probs"]))
             flip = token_flip_config(self.config)
             if flip is not None:
                 batch.extra_info["token_flip_config"] = flip

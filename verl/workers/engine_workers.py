@@ -422,6 +422,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
             filler = min(indices, key=lambda i: int(lengths[i])) if indices else int(lengths.argmin())
             indices += [filler] * (count - len(indices))
         excluded = ["old_native_experts", "old_router_probs", "old_log_probs", "rollout_log_probs", "advantages"]
+        excluded.append("r3_old_replay_log_probs")
         if not self.engine.enable_routing_reweight:
             excluded.append("routed_experts")
         label = tu.get_non_tensor_data(data, "r3_balance_label", None)
@@ -869,13 +870,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @_with_routing_replay_flag(enabled=True, observe_drift=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
         if tu.get_non_tensor_data(data, "r3_collect_bypass_anchors", False):
-            native = self.actor._infer_diagnostic_log_probs(data, native=True)
+            # Full R3 has one shared frozen score for training and strict replay.
+            native = None if self.enable_routing_replay else self.actor._infer_diagnostic_log_probs(data, native=True)
             replay = self.actor._infer_diagnostic_log_probs(data)
-            if native is None:
+            if replay is None:
                 return None
-            return tu.get_tensordict(
-                tensor_dict={"r3_old_native_log_probs": native, "r3_old_replay_log_probs": replay}
-            )
+            anchors = {"r3_old_replay_log_probs": replay}
+            if native is not None:
+                anchors["r3_old_native_log_probs"] = native
+            return tu.get_tensordict(tensor_dict=anchors)
         diagnostic_route = tu.get_non_tensor_data(data, "logprob_decomposition_route", default=None)
         if diagnostic_route is not None:
             if diagnostic_route not in ("native", "replay"):

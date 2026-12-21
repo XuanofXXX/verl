@@ -42,8 +42,8 @@ def logprob_decomposition_enabled(config, step: int | None = None, *, v1: bool =
     if not rollout.calculate_log_probs or not rollout.enable_rollout_routing_replay:
         raise ValueError("logprob decomposition requires rollout log probabilities and rollout routing capture")
     correction = config.algorithm.get("rollout_correction", {}) or {}
-    if correction.get("bypass_mode", False) and not (v1 and replay.mode == "disabled"):
-        raise ValueError("logprob decomposition requires bypass_mode=false except for native routing on V1")
+    if correction.get("bypass_mode", False) and not (v1 and replay.mode in ("disabled", "R3")):
+        raise ValueError("logprob decomposition requires bypass_mode=false except for native routing or full R3 on V1")
     return step is None or step % interval == 0
 
 
@@ -367,7 +367,10 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
     sampled = data["r3_sampled"].cpu().tolist()
     # Bypass PPO uses rollout scores for loss. Compare policies at the same cycle
     # boundary as decoupled PPO, without substituting that denominator for the anchor.
-    old_key = "r3_old_native_log_probs" if tu.get_non_tensor_data(data, "r3_bypass", False) else "old_log_probs"
+    old_key = "old_log_probs"
+    if tu.get_non_tensor_data(data, "r3_bypass", False):
+        # Full R3 trains on the replay route, so its frozen training-route score is c.
+        old_key = "r3_old_replay_log_probs" if diagnostic_replay is None else "r3_old_native_log_probs"
     training_old = data[old_key].cpu().unbind()
     if diagnostic_replay is None:
         old = training_old

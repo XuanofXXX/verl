@@ -110,13 +110,16 @@ def test_missing_rollout_capture_is_rejected(field, value):
         logprob_decomposition_enabled(config)
 
 
-def test_bypass_requires_native_v1_and_interval_default_is_free():
+def test_bypass_supports_native_and_full_r3_only_on_v1():
     config = _config(3)
     assert not logprob_decomposition_enabled(config, 2)
     assert logprob_decomposition_enabled(config, 3)
     config.algorithm.rollout_correction.bypass_mode = True
     with pytest.raises(ValueError, match="bypass_mode=false"):
         logprob_decomposition_enabled(config)
+    assert logprob_decomposition_enabled(config, 3, v1=True)
+    assert not logprob_decomposition_enabled(config, 2, v1=True)
+    config.actor_rollout_ref.actor.megatron.router_replay.mode = "R2.5"
     with pytest.raises(ValueError, match="bypass_mode=false"):
         logprob_decomposition_enabled(config, 3, v1=True)
     config.actor_rollout_ref.actor.megatron.router_replay.mode = "disabled"
@@ -1007,13 +1010,15 @@ def test_v1_actor_capture_selects_update_independently_of_decomposition(interval
         assert worker.update_actor.call_args.args[0].extra_info.get("actor_nsys_label") == expected
 
 
-def test_native_bypass_separates_diagnostic_anchors_from_ppo_denominator():
+@pytest.mark.parametrize("mode", ["disabled", "R3"])
+def test_bypass_separates_diagnostic_anchors_from_ppo_denominator(mode):
     from transfer_queue import KVBatchMeta
 
     config = _config()
-    config.actor_rollout_ref.actor.megatron.router_replay.mode = "disabled"
+    config.actor_rollout_ref.actor.megatron.router_replay.mode = mode
+    r3 = mode == "R3"
     config.algorithm.rollout_correction.update(bypass_mode=True, rollout_is="token")
-    config.trainer = {"v1": {"logprob_decomposition_sample_fraction": 1.0}}
+    config.trainer = {"v1": {"logprob_decomposition_sample_fraction": 1.0, "r3_balance_sampled_rows": False}}
     batch = KVBatchMeta(keys=["a_1_0"], tags=[{}], partition_id="train", fields=["response_mask"])
     trainer = SimpleNamespace(
         config=config,
@@ -1037,7 +1042,12 @@ def test_native_bypass_separates_diagnostic_anchors_from_ppo_denominator():
         sampling = put.call_args.kwargs["fields"]
 
     assert batch.extra_info["r3_bypass"] and "token_flip_config" not in batch.extra_info
-    assert {"old_log_probs", "r3_old_native_log_probs", "r3_old_replay_log_probs"} <= set(batch.fields)
+    anchors = {"r3_old_replay_log_probs"}
+    if not r3:
+        anchors.add("r3_old_native_log_probs")
+    assert anchors | {"old_log_probs", "routed_experts"} <= set(batch.fields)
+    assert ("r3_old_native_log_probs" in batch.fields) == (not r3)
+    assert batch.extra_info.get("r3_native_training", False) == (not r3)
     compute = ActorRolloutRefWorker.compute_log_prob
     while hasattr(compute, "__wrapped__"):
         compute = compute.__wrapped__
@@ -1046,9 +1056,12 @@ def test_native_bypass_separates_diagnostic_anchors_from_ppo_denominator():
     actor = object.__new__(TrainingWorker)
     actor.device_name = "cpu"
 
+    routes = []
+
     def infer(probe, *, r3_response_only):
         assert r3_response_only and not tu.get_non_tensor_data(probe, "compute_loss", True)
         replay = tu.get_non_tensor_data(probe, "enable_routing_replay", None)
+        routes.append(replay)
         assert ("routed_experts" in probe) == replay
         assert tu.get_non_tensor_data(probe, "logprob_decomposition_route", None) == ("replay" if replay else "native")
         torch.rand(1)
@@ -1058,14 +1071,19 @@ def test_native_bypass_separates_diagnostic_anchors_from_ppo_denominator():
     inputs = TensorDict({"routed_experts": torch.zeros(1, 1)}, batch_size=[1])
     tu.assign_non_tensor(inputs, r3_collect_bypass_anchors=True)
     rng = torch.random.get_rng_state()
-    data = compute(SimpleNamespace(actor=actor), inputs)
+    data = compute(SimpleNamespace(actor=actor, enable_routing_replay=r3), inputs)
     assert torch.equal(rng, torch.random.get_rng_state())
-    assert set(data.keys()) == {"r3_old_native_log_probs", "r3_old_replay_log_probs"}
+    assert routes == ([True] if r3 else [False, True])
+    assert set(data.keys()) == anchors
     data.update(sampling)
     data.update(dict(response_mask=_nested([[1.0]]), old_log_probs=rollout, rollout_log_probs=rollout))
     tu.assign_non_tensor(data, r3_bypass=True)
-    metrics = preupdate_logprob_metrics(data, None, _nested([[-2.0, 0.0]]), diagnostic_replay=_nested([[-3.0]]))
-    expected = dict(routing=1, parameter=4, system=2, total=7, staleness_log_diff=3)
+    if r3:
+        metrics = preupdate_logprob_metrics(data, _nested([[-2.0]]), _nested([[-3.0, 0.0]]))
+        expected = dict(routing=0, parameter=4, system=2, total=6, staleness_log_diff=4, native_minus_replay=1)
+    else:
+        metrics = preupdate_logprob_metrics(data, None, _nested([[-2.0, 0.0]]), diagnostic_replay=_nested([[-3.0]]))
+        expected = dict(routing=1, parameter=4, system=2, total=7, staleness_log_diff=3)
     for key, value in expected.items():
         assert metrics[f"r3_logprob/{key}/token/mean"] == value
     assert data["old_log_probs"].values().item() == -9

@@ -34,12 +34,19 @@ from verl.trainer.ppo.v1.trainer_separate_async import HybridEngineMode, PPOTrai
 
 
 @pytest.mark.parametrize(
-    "precompute,bypass,interval",
-    [(True, False, 1), (False, False, 1), (True, True, 0), (False, True, 1), (False, True, 2)],
+    "precompute,bypass,interval,mode",
+    [
+        (True, False, 1, "R3"),
+        (False, False, 1, "R3"),
+        (True, True, 0, "disabled"),
+        (False, True, 1, "disabled"),
+        (False, True, 2, "disabled"),
+        (False, True, 1, "R3"),
+        (False, True, 2, "R3"),
+    ],
 )
-def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass, interval):
+def test_old_log_prob_sync_cycle(monkeypatch, caplog, precompute, bypass, interval, mode):
     observe = interval == 1
-    mode = "disabled" if bypass else "R3"
     overrides = [
         "trainer.v1.trainer_mode=separate_async",
         "trainer.v1.separate_async.hybrid_rollout.enable_switch=false",
