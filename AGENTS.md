@@ -117,9 +117,10 @@ Co-authored-by: gemini-code-assist
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
-### Resolving agent reviews
+### 修改前检查边界情况
 
-Review comments from agent bots (e.g., gemini-code-assist) can be outdated or wrong. Always verify their suggestions against the current state of the repo before applying them.
+无论修改由用户、助手还是评审机器人提出，在建议或实施前都要对照当前代码和配置，沿实际执行路径检查边界情况。
+用最小反例检验预期，例如全组答错但格式分不同、过滤额度耗尽。说明可能的反效果，实施时用针对性测试或样本回放验证。
 
 ---
 
