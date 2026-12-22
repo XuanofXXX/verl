@@ -116,9 +116,15 @@ class RewardLoopWorker:
         """
         self.config = config
         self.reward_router_address = reward_router_address
-        self.think_format_penalty = float(config.reward.get("reward_kwargs", {}).get("think_format_penalty", 0))
+        reward_kwargs = config.reward.get("reward_kwargs", {})
+        self.think_format_penalty = float(reward_kwargs.get("think_format_penalty", 0))
+        self.think_format_correct_only = reward_kwargs.get("think_format_correct_only", False)
+        if not isinstance(self.think_format_correct_only, bool):
+            raise ValueError("think_format_correct_only must be a boolean")
         if not math.isfinite(self.think_format_penalty) or self.think_format_penalty < 0:
             raise ValueError("think_format_penalty must be finite and nonnegative")
+        if self.think_format_correct_only and self.think_format_penalty >= 1:
+            raise ValueError("think_format_correct_only requires think_format_penalty < 1")
         self._init_reward_fn()
         self.loop = get_event_loop()
 
@@ -157,6 +163,12 @@ class RewardLoopWorker:
             valid = await self.loop.run_in_executor(None, valid_think_format, self.input_tokenizer, data[-1])
             adjustment = 0.0 if valid else -self.think_format_penalty
             info = result.setdefault("reward_extra_info", {})
+            if self.think_format_correct_only:
+                # Keep all incorrect submissions tied, even when the filter budget is exhausted.
+                acc = info.get("acc")
+                if acc not in (0, 1):
+                    raise ValueError("think_format_correct_only requires binary acc in reward_extra_info")
+                adjustment *= float(acc)
             info["think_format_valid"] = int(valid)
             info["think_format_reward"] = adjustment
             result["reward_score"] += adjustment
