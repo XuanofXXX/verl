@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def capture(tmp_path, **overrides):
+    if not (ROOT / "scripts/hope/math/ling3_grpo_math.sh").is_file():
+        pytest.skip("Legacy Ling3 launcher is local-only")
     template = tmp_path / "scripts/hope/qwen3_30a3b_template.sh"
     template.parent.mkdir(parents=True)
     shared = (ROOT / "scripts/hope/qwen3_30a3b_template.sh").read_text()

@@ -63,6 +63,8 @@ CAPTURE_FIELDS = (
 
 
 def _run_experiment(tmp_path, experiment, overrides=None, args=()):
+    if not (ROOT / "scripts/hope" / experiment).is_file():
+        pytest.skip("Legacy experiment launcher is local-only")
     checkout = tmp_path / "checkout"
     template = checkout / "scripts/hope/qwen3_30a3b_template.sh"
     template.parent.mkdir(parents=True)

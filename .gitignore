@@ -168,3 +168,17 @@ runs/
 !/scripts/hope/template.hope
 /config.yaml
 /verl_workspace/
+
+# Legacy HOPE experiment launchers kept locally. Shared tooling and qwen35 stay tracked.
+/scripts/hope/alfworld/
+/scripts/hope/checkpoint_bench/
+/scripts/hope/code_contests/
+/scripts/hope/deepseek/
+/scripts/hope/IF/
+/scripts/hope/math/
+/scripts/hope/mixed/
+/scripts/hope/qwen4/
+/scripts/hope/routing_regret/
+/scripts/hope/terminal_bench/
+/scripts/hope/qwen3_base_30a3b_grpo_IF_clean.sh
+/scripts/hope/run_experimental_envs.sh

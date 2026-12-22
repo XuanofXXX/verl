@@ -57,7 +57,7 @@ PYTHON
     )
 
 
-@pytest.mark.parametrize("script", SCRIPTS, ids=lambda p: p.name)
+@pytest.mark.parametrize("script", SCRIPTS, ids=[p.name for p in SCRIPTS])
 def test_launchers_select_alfworld_and_forward_overrides(tmp_path, monkeypatch, script):
     result = capture(tmp_path, script)
     assert result.returncode == 0, result.stderr
@@ -86,29 +86,3 @@ def test_launchers_select_alfworld_and_forward_overrides(tmp_path, monkeypatch, 
         assert cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.max_logprobs == 128
         assert not cfg.actor_rollout_ref.model.use_fused_kernels
         assert cfg.algorithm.norm_adv_by_std_in_grpo  # Preserve baseline advantages.
-
-
-@pytest.mark.parametrize("mode", ["sync", "separate_async"])
-def test_template_builds_v1_resource_overrides_without_starting_services(tmp_path, mode):
-    template = (ROOT / "scripts/hope/qwen3_30a3b_template.sh").read_text()
-    start = template.index("# ----- separate async resource allocation")
-    end = template.index("# ----- performance collection", start)
-    program = (
-        "set -euo pipefail\nEXTRA=()\nppo_mini_batch_size=8\ntrain_batch_size=32\nrollout_n=16\n"
-        + template[start:end]
-        + '\nprintf "%s\\n" "${EXTRA[@]}"\n'
-    )
-    result = subprocess.run(
-        ["bash", "-c", program],
-        env=dict(os.environ, TRAINER_MODE=mode, ROLLOUT_GPU_MEM_UTIL="0.8"),
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    if mode == "separate_async":
-        assert "trainer.use_v1=true" in result.stdout
-        assert "trainer.v1.separate_async.parameter_sync_step=4" in result.stdout
-        assert "actor_rollout_ref.hybrid_engine=false" in result.stdout
-    else:
-        assert "trainer.use_v1" not in result.stdout

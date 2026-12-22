@@ -257,3 +257,23 @@ def test_ray_advertises_physical_host_on_head_and_workers(host, expected):
     assert json.loads(result[-1]) == {f"verl_host:{expected}": 1}
     for command in ("ray start --head", "ray start --address="):
         assert '--resources="$ray_host_resource"' in SOURCE.split(command, 1)[1].splitlines()[0]
+
+
+@pytest.mark.parametrize("mode", ["sync", "separate_async"])
+def test_template_builds_v1_resource_overrides_without_starting_services(tmp_path, mode):
+    args = template_args(
+        tmp_path,
+        TRAINER_MODE=mode,
+        TRAIN_BATCH_SIZE="32",
+        PPO_MINI_BATCH_SIZE="8",
+        PARAMETER_SYNC_STEP="",
+        HYBRID_ROLLOUT_ENABLE_SWITCH="false",
+    )
+    assert f"trainer.v1.trainer_mode={mode}" in args
+    sync_steps = [arg for arg in args if arg.startswith("trainer.v1.separate_async.parameter_sync_step=")]
+    if mode == "separate_async":
+        assert sync_steps == ["trainer.v1.separate_async.parameter_sync_step=4"]
+        assert "trainer.v1.separate_async.hybrid_rollout.enable_switch=false" in args
+        assert "actor_rollout_ref.hybrid_engine=${trainer.v1.separate_async.hybrid_rollout.enable_switch}" in args
+    else:
+        assert not sync_steps
