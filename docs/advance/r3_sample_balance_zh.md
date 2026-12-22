@@ -4,6 +4,14 @@
 
 V1 默认按比例抽样，再在 DP 和机器之间均衡分配，无需额外开关。各项 log prob 的定义和权重时点见 [R3 分解说明](r3_logprob_decomposition_zh.md)。
 
+## 保持 old 与 new 的样本顺序
+
+[Qwen3.5 Math R3](../../scripts/hope/qwen35/math_grpo_a2r2_muon_64bs_R3.sh) 和 [Code R3](../../scripts/hope/qwen35/code_grpo_a2r2_muon_64bs_R3.sh) 默认设置 `R3_BALANCE_SAMPLED_ROWS=false`。[共享入口](../../scripts/hope/qwen35/run_qwen35.sh) 将它传给 `trainer.v1.r3_balance_sampled_rows`。设为 `true` 可恢复之前的诊断重排。其他 V1 作业默认仍开启重排。
+
+关闭时，V1 保留 old 之前的全批长度均衡、原有诊断抽样和分解指标。Actor 沿用 old 的 DP 分片和行顺序，跳过下文的第二次分配和对应的 `r3_balance` 标签。抽样 native 前向仍会按 DP 最大抽样行数补齐，可能增加等待。
+
+这两个脚本每个本地批次只做一次更新，Actor 关闭 shuffle，old 和 new 均使用动态分批，每卡 token 预算相同。保持这些条件才能对齐微批次成员和顺序。训练和推理内核仍可能产生数值差异，先看 `r3_logprob/local_step/0/parameter/token/rms` 和 `timing_s/update_actor`。
+
 ## 一个容易误判的等待案例
 
 在启用抽样均衡前，一次 A2R1 实验记录了下面的时间。两个 rank 分别代表两台 Actor 机器。

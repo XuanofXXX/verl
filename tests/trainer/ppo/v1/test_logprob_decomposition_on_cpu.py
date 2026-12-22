@@ -292,24 +292,37 @@ def test_preupdate_worker_reuses_training_replay_and_masks_padding(nested_versio
         assert result["token_flip/native_coeff_l1"] == 0
     else:
         assert "token_flip/n_tokens" not in result
-    prefix = "r3_logprob/staleness_ratio/token/"
+    assert not any(k.startswith(("r3_logprob/staleness_ratio/", "r3_logprob/staleness_diff/")) for k in result)
+    expected_old = 77 - 1 if native_training else 0
+    assert result["r3_logprob/routing_old/token/count"] == 2
+    assert result["r3_logprob/routing_old/token/mean"] == expected_old
+    assert result["r3_logprob/routing_old/sequence/mean"] == 2 * expected_old
+    for level in ("token", "sequence"):
+        assert result[f"r3_logprob/policy_update_log_ratio/{level}/mean"] == pytest.approx(
+            result[f"r3_logprob/routing/{level}/mean"]
+            + result[f"r3_logprob/parameter/{level}/mean"]
+            - result[f"r3_logprob/routing_old/{level}/mean"]
+        )
+    prefix = "r3_logprob/policy_update_ratio/token/"
     if native_training:
         assert result[prefix + "count"] == 3  # includes unsampled and zero-IS-weight tokens
         assert result[prefix + "mean_log_ratio"] == -78  # native -1 minus native old 77
         assert result[prefix + "mean"] == pytest.approx(np.exp(-78), abs=0)
         assert result[prefix + "rms"] == pytest.approx(np.exp(-78), abs=0)
         assert result["r3_logprob/staleness_log_diff/token/rms"] == 78
-        assert result["r3_logprob/staleness_diff/token/count"] == result["r3_logprob/parameter/token/count"] == 2
-        assert result["r3_logprob/staleness_diff/token/mean"] == -78
-        assert result["r3_logprob/staleness_diff/sequence/rms"] == 156
+        assert (
+            result["r3_logprob/policy_update_log_ratio/token/count"] == result["r3_logprob/parameter/token/count"] == 2
+        )
+        assert result["r3_logprob/policy_update_log_ratio/token/mean"] == -78
+        assert result["r3_logprob/policy_update_log_ratio/sequence/rms"] == 156
     else:
         assert result["r3_logprob/native_minus_replay/token/mean"] == -3
         assert result["r3_logprob/routing/token/rms"] == 0
         assert result["r3_logprob/total/token/mean"] == 2
         assert result[prefix + "mean_log_ratio"] == 1  # actual R3 new 2 minus actual R3 old 1
         assert result["r3_logprob/staleness_log_diff/token/count"] == 3
-        assert result["r3_logprob/staleness_diff/token/count"] == 2
-        assert result["r3_logprob/staleness_diff/token/rms"] == result["r3_logprob/parameter/token/rms"] == 1
+        assert result["r3_logprob/policy_update_log_ratio/token/count"] == 2
+        assert result["r3_logprob/policy_update_log_ratio/token/rms"] == result["r3_logprob/parameter/token/rms"] == 1
     worker._postprocess_output.assert_called_once()
     assert not worker._postprocess_output.call_args.kwargs["forward_only"]
     assert result["r3_logprob/replay_residual/token/count"] == 3
@@ -336,11 +349,13 @@ def test_preupdate_worker_reuses_training_replay_and_masks_padding(nested_versio
     merged = agg.get_aggregated_metrics()
     assert merged["r3_logprob/cross/sum_rs"] == 8 * expected_r
     assert merged["r3_logprob/staleness_log_diff/token/count"] == 12
-    assert merged["r3_logprob/staleness_diff/token/count"] == 8
+    assert merged["r3_logprob/policy_update_log_ratio/token/count"] == 8
     if not native_training:
         assert merged["r3_logprob/native_minus_replay/token/mean"] == -3
     assert merged["r3_logprob/replay_residual/token/count"] == 12
     assert merged["r3_logprob/routing/token/count"] == 8
+    assert merged["r3_logprob/routing_old/token/count"] == 8
+    assert merged["r3_logprob/routing_old/token/rms"] == abs(expected_old)
 
 
 @pytest.mark.parametrize("record_system,anchor", [(True, None), (True, 2), (False, 2)])
@@ -389,6 +404,7 @@ def test_ragged_preupdate_matches_dense_metrics(record_system, anchor, has_sampl
         *(x.to_padded_tensor(0) for x in (b, b, c, d)),
         masks.to_padded_tensor(0).bool() & real[:, None],
         sampled_rows=sampled,
+        training_old_log_probs=c.to_padded_tensor(0),
         old_policy_version=anchor,
         rollout_version_bounds=versions,
     )
@@ -404,9 +420,8 @@ def test_ragged_preupdate_matches_dense_metrics(record_system, anchor, has_sampl
     expected.update(
         {k.replace("/routing/", "/native_minus_replay/"): v for k, v in probe_terms.items() if "/routing/" in k}
     )
-    assert {k: v for k, v in actual.items() if not k.startswith("r3_logprob/staleness_")} == pytest.approx(
-        expected, nan_ok=True
-    )
+    separate = ("r3_logprob/policy_update_", "r3_logprob/staleness_log_diff/")
+    assert {k: v for k, v in actual.items() if not k.startswith(separate)} == pytest.approx(expected, nan_ok=True)
 
 
 def test_token_flip_coefficient_matches_vanilla_backward():
@@ -491,7 +506,7 @@ def test_native_token_flip_pools_counts_and_coefficients(threshold):
     assert out["token_flip/i_rms"] == pytest.approx(np.sqrt((np.log(0.8) ** 2 + np.log(2) ** 2) / 3))
 
 
-def test_native_staleness_matches_parameter_when_routes_agree():
+def test_native_policy_update_matches_parameter_when_routes_agree():
     # The unsampled row changes drastically. Neither paired log difference should include it.
     old = _nested([[-2, -2, -2], [-3], [-5]])
     new = _nested([[-1, -99, -3], [-3], [-1]])
@@ -511,9 +526,9 @@ def test_native_staleness_matches_parameter_when_routes_agree():
     unchanged = preupdate_logprob_metrics(
         data, None, _nested([row.tolist() + [0] for row in old.unbind()]), diagnostic_replay=old
     )
-    prefix = "r3_logprob/staleness_diff/"
+    prefix = "r3_logprob/policy_update_log_ratio/"
     assert unchanged[prefix + "token/rms"] == 0
-    assert unchanged["r3_logprob/staleness_ratio/token/rms"] == pytest.approx(1)
+    assert unchanged["r3_logprob/policy_update_ratio/token/rms"] == pytest.approx(1)
     assert metrics[prefix + "token/rms"] == pytest.approx(np.sqrt(2 / 3))
     assert metrics[prefix + "sequence/rms"] == 0  # signed changes cancel within the first row
     assert metrics["r3_logprob/staleness_log_diff/token/count"] == 4
@@ -524,10 +539,10 @@ def test_native_staleness_matches_parameter_when_routes_agree():
     assert merged[prefix + "token/rms"] == pytest.approx(np.sqrt(1 / 3))
     for name, value in merged.items():
         if name.startswith("r3_logprob/parameter/"):
-            assert merged[name.replace("/parameter/", "/staleness_diff/")] == pytest.approx(value)
+            assert merged[name.replace("/parameter/", "/policy_update_log_ratio/")] == pytest.approx(value)
 
 
-def test_native_staleness_ratios_pool_tokens_and_response_products():
+def test_native_policy_update_ratios_pool_tokens_and_response_products():
     def compute(log_e, masks, real):
         replay = _nested([[0.0] * len(row) for row in masks])
         data = TensorDict(
@@ -554,7 +569,7 @@ def test_native_staleness_ratios_pool_tokens_and_response_products():
     for metrics in shards:
         agg.add_step_metrics(metrics, sample_count=1)
     values = agg.get_aggregated_metrics()
-    prefix = "r3_logprob/staleness_ratio/"
+    prefix = "r3_logprob/policy_update_ratio/"
     assert values[prefix + "token/count"] == 4
     assert values[prefix + "token/invalid_count"] == 1
     assert values[prefix + "token/mean"] == pytest.approx((2 + 3 + 1 + 0.5) / 4)
@@ -568,7 +583,7 @@ def test_native_staleness_ratios_pool_tokens_and_response_products():
     assert values[log_prefix + "token/absmean"] == pytest.approx(np.abs(logs).mean())
     assert values[log_prefix + "token/l2"] == pytest.approx(np.linalg.norm(logs))
     assert values[log_prefix + "sequence/rms"] == pytest.approx(np.log(6) / np.sqrt(2))
-    assert values["r3_logprob/staleness_diff/token/count"] == 0
+    assert values["r3_logprob/policy_update_log_ratio/token/count"] == 0
     assert values[prefix + "sequence/count"] == 2
     assert values[prefix + "sequence/invalid_count"] == 1
     assert values[prefix + "sequence/mean"] == pytest.approx((2 * 3 + 1) / 2)
@@ -655,7 +670,7 @@ def test_dataproto_r3_aligns_actual_old_with_shifted_training_scores():
     assert metrics["r3_logprob/total/token/mean"] == 1
     assert metrics["r3_logprob/staleness_log_diff/token/count"] == 3
     assert metrics["r3_logprob/staleness_log_diff/token/mean"] == pytest.approx((1 - 2 - 4) / 3)
-    assert metrics["r3_logprob/staleness_diff/sequence/mean"] == (1 - 6) / 2
+    assert metrics["r3_logprob/policy_update_log_ratio/sequence/mean"] == (1 - 6) / 2
 
 
 @pytest.mark.parametrize("fully_async", [False, True])
@@ -1008,6 +1023,196 @@ def test_v1_actor_capture_selects_update_independently_of_decomposition(interval
         trainer.local_trigger_step = local
         PPOTrainer._update_actor(trainer, SimpleNamespace(extra_info={}), {})
         assert worker.update_actor.call_args.args[0].extra_info.get("actor_nsys_label") == expected
+
+
+def test_v1_step_logs_r3_logprob_per_local_trigger_step():
+    from transfer_queue import KVBatchMeta
+
+    from verl.trainer.ppo.logprob_decomposition import extract_local_step_logprob_metrics
+
+    assert extract_local_step_logprob_metrics({"actor/pg_loss": 0.1}, 0) == {}
+
+    def _run_step(sync_steps: int):
+        per_local = [
+            {
+                "r3_logprob/cross/n_tokens": 100.0 + 10.0 * k,
+                "r3_logprob/cross/invalid_tokens": 0.0,
+                "r3_logprob/cross/sum_r2": 0.0,
+                "r3_logprob/cross/sum_s2": 0.01 * (k + 1),
+                "r3_logprob/cross/sum_h2": 0.04,
+                "r3_logprob/cross/sum_total2": 0.05 + 0.01 * k,
+                "r3_logprob/cross/sum_rs": 0.0,
+                "r3_logprob/cross/sum_rh": 0.0,
+                "r3_logprob/cross/sum_sh": -0.005 * (k + 1),
+                "r3_logprob/parameter/token/count": 100.0 + 10.0 * k,
+                "r3_logprob/parameter/token/mean": 0.0,
+                "r3_logprob/parameter/token/std": 0.01 * (k + 1),
+                "r3_logprob/parameter/token/absmean": 0.005 * (k + 1),
+                "r3_logprob/parameter/token/rms": 0.01 * (k + 1),
+                "r3_logprob/parameter/token/min": -0.02,
+                "r3_logprob/parameter/token/max": 0.02,
+                "r3_logprob/parameter/token/absmax": 0.02,
+                "r3_logprob/parameter/token/l1": 1.0,
+                "r3_logprob/parameter/token/l2": 0.1,
+                "r3_logprob/parameter/sequence/count": 4.0,
+                "r3_logprob/parameter/sequence/mean": 0.0,
+                "r3_logprob/parameter/sequence/std": 0.1,
+                "r3_logprob/parameter/sequence/absmean": 0.1,
+                "r3_logprob/parameter/sequence/rms": 0.1,
+                "r3_logprob/parameter/sequence/min": -0.1,
+                "r3_logprob/parameter/sequence/max": 0.1,
+                "r3_logprob/parameter/sequence/absmax": 0.1,
+                "r3_logprob/parameter/sequence/l1": 0.4,
+                "r3_logprob/parameter/sequence/l2": 0.2,
+                "r3_logprob/policy_update_log_ratio/token/count": 100.0 + 10.0 * k,
+                "r3_logprob/policy_update_log_ratio/token/mean": 0.0,
+                "r3_logprob/policy_update_log_ratio/token/std": 0.02 * (k + 1),
+                "r3_logprob/policy_update_log_ratio/token/absmean": 0.01 * (k + 1),
+                "r3_logprob/policy_update_log_ratio/token/rms": 0.02 * (k + 1),
+                "r3_logprob/policy_update_log_ratio/token/min": -0.03,
+                "r3_logprob/policy_update_log_ratio/token/max": 0.03,
+                "r3_logprob/policy_update_log_ratio/token/absmax": 0.03,
+                "r3_logprob/policy_update_log_ratio/token/l1": 1.0,
+                "r3_logprob/policy_update_log_ratio/token/l2": 0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/count": 4.0,
+                "r3_logprob/policy_update_log_ratio/sequence/mean": 0.0,
+                "r3_logprob/policy_update_log_ratio/sequence/std": 0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/absmean": 0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/rms": 0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/min": -0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/max": 0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/absmax": 0.2,
+                "r3_logprob/policy_update_log_ratio/sequence/l1": 0.8,
+                "r3_logprob/policy_update_log_ratio/sequence/l2": 0.4,
+                "r3_logprob/system/token/count": 50.0 if k == 0 else 0.0,
+                **({"r3_logprob/system/token/rms": 0.017} if k == 0 else {}),
+                "r3_logprob/system/token/mean": 0.0,
+                "r3_logprob/system/token/std": 0.017,
+                "r3_logprob/system/token/absmean": 0.01,
+                "r3_logprob/system/token/min": -0.05,
+                "r3_logprob/system/token/max": 0.05,
+                "r3_logprob/system/token/absmax": 0.05,
+                "r3_logprob/system/token/l1": 0.5,
+                "r3_logprob/system/token/l2": 0.12,
+                "r3_logprob/system/sequence/count": 2.0 if k == 0 else 0.0,
+                **({"r3_logprob/system/sequence/rms": 0.2} if k == 0 else {}),
+                "r3_logprob/system/sequence/mean": 0.0,
+                "r3_logprob/system/sequence/std": 0.2,
+                "r3_logprob/system/sequence/absmean": 0.2,
+                "r3_logprob/system/sequence/min": -0.2,
+                "r3_logprob/system/sequence/max": 0.2,
+                "r3_logprob/system/sequence/absmax": 0.2,
+                "r3_logprob/system/sequence/l1": 0.4,
+                "r3_logprob/system/sequence/l2": 0.28,
+                "r3_logprob/async_stale_system_diff/token/count": 100.0,
+                "r3_logprob/async_stale_system_diff/token/rms": 0.018,
+                "r3_logprob/async_stale_system_diff/token/mean": 0.0,
+                "r3_logprob/async_stale_system_diff/token/std": 0.018,
+                "r3_logprob/async_stale_system_diff/token/absmean": 0.01,
+                "r3_logprob/async_stale_system_diff/token/min": -0.05,
+                "r3_logprob/async_stale_system_diff/token/max": 0.05,
+                "r3_logprob/async_stale_system_diff/token/absmax": 0.05,
+                "r3_logprob/async_stale_system_diff/token/l1": 1.0,
+                "r3_logprob/async_stale_system_diff/token/l2": 0.18,
+                "r3_logprob/async_stale_system_diff/sequence/count": 4.0,
+                "r3_logprob/async_stale_system_diff/sequence/rms": 0.3,
+                "r3_logprob/async_stale_system_diff/sequence/mean": 0.0,
+                "r3_logprob/async_stale_system_diff/sequence/std": 0.3,
+                "r3_logprob/async_stale_system_diff/sequence/absmean": 0.3,
+                "r3_logprob/async_stale_system_diff/sequence/min": -0.3,
+                "r3_logprob/async_stale_system_diff/sequence/max": 0.3,
+                "r3_logprob/async_stale_system_diff/sequence/absmax": 0.3,
+                "r3_logprob/async_stale_system_diff/sequence/l1": 1.2,
+                "r3_logprob/async_stale_system_diff/sequence/l2": 0.6,
+            }
+            for k in range(sync_steps)
+        ]
+        for local in per_local:
+            local.update(
+                {
+                    key.replace("/parameter/", "/routing_old/"): value
+                    for key, value in local.items()
+                    if key.startswith("r3_logprob/parameter/")
+                }
+            )
+        # Remove per-stat fields when count == 0 to match real preupdate_logprob_metrics output.
+        for k in range(1, sync_steps):
+            for level in ("token", "sequence"):
+                for stat in ("mean", "std", "absmean", "min", "max", "absmax", "l1", "l2"):
+                    per_local[k].pop(f"r3_logprob/system/{level}/{stat}", None)
+
+        trainer = SimpleNamespace(
+            config=OmegaConf.create({"data": {"train_batch_size": 4 * sync_steps}}),
+            parameter_sync_step=sync_steps,
+            precompute_old_log_probs=False,
+            prepare_step=lambda: {},
+            _prepare_local_batch=lambda i, timing_raw, sample_bsz: (
+                KVBatchMeta(keys=[f"k_{i}"], tags=[{"is_padding": False}], partition_id="train"),
+                {},
+            ),
+            _update_local_batch=lambda batch, iter_metrics, timing_raw: (
+                iter_metrics.update(per_local[trainer.local_trigger_step]) or batch
+            ),
+        )
+        metrics = {}
+        PPOTrainer.step(trainer, metrics, {})
+        return metrics
+
+    metrics_4 = _run_step(4)
+    for k in range(4):
+        assert metrics_4[f"r3_logprob/local_step/{k}/parameter/token/rms"] == pytest.approx(0.01 * (k + 1))
+        assert metrics_4[f"r3_logprob/local_step/{k}/routing_old/token/rms"] == pytest.approx(0.01 * (k + 1))
+        assert metrics_4[f"r3_logprob/local_step/{k}/policy_update_log_ratio/token/rms"] == pytest.approx(
+            0.02 * (k + 1)
+        )
+        assert metrics_4[f"r3_logprob/local_step/{k}/cross/sum_s2"] == pytest.approx(0.01 * (k + 1))
+        assert metrics_4[f"r3_logprob/local_step/{k}/cross/sum_sh"] == pytest.approx(-0.005 * (k + 1))
+    assert metrics_4["r3_logprob/local_step/0/system/token/count"] == 50.0
+    assert metrics_4["r3_logprob/local_step/0/system/token/rms"] == pytest.approx(0.017)
+    assert metrics_4["r3_logprob/local_step/1/system/token/count"] == 0.0
+    assert "r3_logprob/local_step/1/system/token/rms" not in metrics_4
+    assert sum(metrics_4[f"r3_logprob/local_step/{k}/cross/sum_s2"] for k in range(4)) == pytest.approx(
+        metrics_4["r3_logprob/cross/sum_s2"]
+    )
+    assert sum(metrics_4[f"r3_logprob/local_step/{k}/cross/n_tokens"] for k in range(4)) == pytest.approx(
+        metrics_4["r3_logprob/cross/n_tokens"]
+    )
+
+    metrics_1 = _run_step(1)
+    assert not any(key.startswith("r3_logprob/local_step/") for key in metrics_1)
+    assert metrics_1["r3_logprob/cross/sum_s2"] == pytest.approx(0.01)
+
+
+def test_aggregate_ignores_nested_local_step_keys():
+    pooled = aggregate_logprob_decomposition_metrics(
+        {
+            "r3_logprob/cross/n_tokens": [10.0],
+            "r3_logprob/cross/sum_s2": [0.1],
+            "r3_logprob/local_step/0/system/token/count": [5.0],
+            "r3_logprob/parameter/token/count": [10.0],
+            "r3_logprob/parameter/token/mean": [0.0],
+            "r3_logprob/parameter/token/std": [0.1],
+            "r3_logprob/parameter/token/absmean": [0.1],
+            "r3_logprob/parameter/token/rms": [0.1],
+            "r3_logprob/parameter/token/min": [-0.1],
+            "r3_logprob/parameter/token/max": [0.1],
+            "r3_logprob/parameter/token/absmax": [0.1],
+            "r3_logprob/parameter/token/l1": [1.0],
+            "r3_logprob/parameter/token/l2": [0.3],
+            "r3_logprob/parameter/sequence/count": [2.0],
+            "r3_logprob/parameter/sequence/mean": [0.0],
+            "r3_logprob/parameter/sequence/std": [0.1],
+            "r3_logprob/parameter/sequence/absmean": [0.1],
+            "r3_logprob/parameter/sequence/rms": [0.1],
+            "r3_logprob/parameter/sequence/min": [-0.1],
+            "r3_logprob/parameter/sequence/max": [0.1],
+            "r3_logprob/parameter/sequence/absmax": [0.1],
+            "r3_logprob/parameter/sequence/l1": [0.2],
+            "r3_logprob/parameter/sequence/l2": [0.14],
+        }
+    )
+    assert pooled["r3_logprob/parameter/token/rms"] == pytest.approx(0.1)
+    assert "r3_logprob/local_step/token/count" not in pooled
 
 
 @pytest.mark.parametrize("mode", ["disabled", "R3"])

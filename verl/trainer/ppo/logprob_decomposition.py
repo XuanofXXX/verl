@@ -182,6 +182,7 @@ def compute_logprob_decomposition_metrics(
     response_mask: torch.Tensor,
     *,
     sampled_rows: torch.Tensor | None = None,
+    training_old_log_probs: torch.Tensor | None = None,
     old_policy_version: int | None = None,
     rollout_version_bounds: Sequence[tuple[int | None, int | None]] | None = None,
 ) -> dict[str, float]:
@@ -207,6 +208,10 @@ def compute_logprob_decomposition_metrics(
         # Combine per token before taking norms; component RMS values are not additive.
         "replay_residual": replay - rollout,
     }
+    if training_old_log_probs is not None:
+        if training_old_log_probs.shape != mask.shape:
+            raise ValueError("training_old_log_probs must match the response mask")
+        terms["routing_old"] = training_old_log_probs.detach().float() - old
     term_masks = {}
     if old_policy_version is not None:
         if rollout_version_bounds is None or len(rollout_version_bounds) != mask.size(0):
@@ -223,7 +228,7 @@ def compute_logprob_decomposition_metrics(
     metrics = {}
     if sampled_rows is not None:
         observed = mask & sampled_rows.to(mask.device).bool()[:, None]
-        for name in ("routing", "parameter", "total"):
+        for name in ("routing", "routing_old", "parameter", "total"):
             term_masks[name] = observed
         metrics.update(_cross_metrics(*(terms[name][observed] for name in ("routing", "parameter", "system", "total"))))
     for name, term in terms.items():
@@ -255,9 +260,9 @@ def response_log_probs_cpu(scores, data):
     return torch.nested.nested_tensor_from_jagged(torch.cat(rows).cpu(), offsets=offsets - offsets[0])
 
 
-def _record_staleness_ratio(metrics, level, log_ratios):
+def _record_policy_update_ratio(metrics, level, log_ratios):
     """Keep the original ratio mean and pool both raw moments in log space."""
-    prefix = f"r3_logprob/staleness_ratio/{level}/"
+    prefix = f"r3_logprob/policy_update_ratio/{level}/"
     finite = log_ratios[torch.isfinite(log_ratios)]
     _record_distribution(metrics, f"r3_logprob/staleness_log_diff/{level}", finite)
     metrics[prefix + "count"] = finite.numel()
@@ -382,7 +387,10 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
     record_system = tu.get_non_tensor_data(data, "r3_record_system", True)
     anchor = tu.get_non_tensor_data(data, "r3_anchor_version", None)
     groups = ["system"] * len(sampled)
-    terms = {name: [] for name in ("routing", "parameter", "total", "replay_residual", "staleness_diff")}
+    terms = {
+        name: []
+        for name in ("routing", "routing_old", "parameter", "total", "replay_residual", "policy_update_log_ratio")
+    }
     if diagnostic_replay is None:
         terms["native_minus_replay"] = []
     if record_system:
@@ -453,8 +461,10 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
                 if probe is not None:
                     terms["native_minus_replay"].append(probe.index_select(0, indices).float() - b)
                 terms["routing"].append(a - b)
+                # Both routing terms use actual minus replay: a - f = (a - b) + (b - c) - (f - c).
+                terms["routing_old"].append(actual_old - c.double())
                 terms["parameter"].append(b - c)
-                terms["staleness_diff"].append(training_log_ratios[-1])
+                terms["policy_update_log_ratio"].append(training_log_ratios[-1])
                 terms["total"].append(a - d)
                 sampled_system.append(system)
 
@@ -462,10 +472,10 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
     if flip is not None:
         metrics.update({f"token_flip/{key}": value for key, value in flip_sums.items()})
     empty64 = torch.empty(0, dtype=torch.float64)
-    _record_staleness_ratio(metrics, "token", torch.cat(training_log_ratios) if training_log_ratios else empty64)
+    _record_policy_update_ratio(metrics, "token", torch.cat(training_log_ratios) if training_log_ratios else empty64)
     # A response likelihood ratio is the product of its valid token ratios.
     sequence_logs = torch.stack([row.sum() for row in training_log_ratios]) if training_log_ratios else empty64
-    _record_staleness_ratio(metrics, "sequence", sequence_logs)
+    _record_policy_update_ratio(metrics, "sequence", sequence_logs)
     tokens = {}
     empty = torch.empty(0, dtype=torch.float32)
     for name, rows in terms.items():
@@ -479,6 +489,44 @@ def preupdate_logprob_metrics(data, native, training_log_probs, *, diagnostic_re
     if total.numel():
         metrics["r3_logprob/closure_absmax"] = (r + s + h - total).abs().max().item()
     return metrics
+
+
+_LOCAL_STEP_RMS_TERMS = (
+    "routing",
+    "routing_old",
+    "native_minus_replay",
+    "parameter",
+    "policy_update_log_ratio",
+    "total",
+    "replay_residual",
+    "system",
+    "async_stale_system_diff",
+)
+_LOCAL_STEP_COUNT_TERMS = ("system", "async_stale_system_diff")
+
+
+def extract_local_step_logprob_metrics(iter_metrics: dict[str, float], local_step: int) -> dict[str, float]:
+    """Snapshot key r3_logprob metrics for one V1 local_trigger_step without extra forwards."""
+    if (
+        "r3_logprob/cross/n_tokens" not in iter_metrics
+        and "r3_logprob/async_stale_system_diff/token/count" not in iter_metrics
+    ):
+        return {}
+
+    prefix = f"r3_logprob/local_step/{local_step}/"
+    out = {}
+    for key, value in iter_metrics.items():
+        if key.startswith("r3_logprob/cross/"):
+            out[prefix + key.removeprefix("r3_logprob/")] = float(value)
+    for name in _LOCAL_STEP_RMS_TERMS:
+        rms_key = f"r3_logprob/{name}/token/rms"
+        if rms_key in iter_metrics:
+            out[f"{prefix}{name}/token/rms"] = float(iter_metrics[rms_key])
+    for name in _LOCAL_STEP_COUNT_TERMS:
+        count_key = f"r3_logprob/{name}/token/count"
+        if count_key in iter_metrics:
+            out[f"{prefix}{name}/token/count"] = float(iter_metrics[count_key])
+    return out
 
 
 def aggregate_logprob_decomposition_metrics(metric_values: dict[str, list[float]]) -> dict[str, float]:
@@ -509,7 +557,9 @@ def aggregate_logprob_decomposition_metrics(metric_values: dict[str, list[float]
     names = ("system", "async_stale_system_diff")
     if sampled:
         names = tuple(
-            key.split("/")[1] for key in metric_values if key.endswith("/token/count") and key.startswith("r3_logprob/")
+            key.split("/")[1]
+            for key in metric_values
+            if key.count("/") == 3 and key.endswith("/token/count") and key.startswith("r3_logprob/")
         )
         pooled.update(
             {key: sum(values) for key, values in metric_values.items() if key.startswith("r3_logprob/cross/")}
@@ -523,7 +573,7 @@ def aggregate_logprob_decomposition_metrics(metric_values: dict[str, list[float]
             counts = np.asarray(metric_values[prefix + "count"])
             count = counts.sum()
             pooled[prefix + "count"] = count.item()
-            if name == "staleness_ratio":
+            if name == "policy_update_ratio":
                 pooled[prefix + "invalid_count"] = sum(metric_values[prefix + "invalid_count"])
                 if count:
                     weights = counts[counts > 0] / count

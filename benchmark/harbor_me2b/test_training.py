@@ -290,3 +290,11 @@ def test_preinstalled_script_requires_exact_hash_and_keeps_task_delta(task):
     script.write_text("changed\n")
     with pytest.raises(ValueError, match="hash does not match"):
         source_template(task, "ubuntu-22-devtools", installed_scripts={"base_install.sh": sha})
+
+
+def test_native_verifier_timeout_can_exceed_default_cap(task, tmp_path):
+    config = task / "task.toml"
+    config.write_text(config.read_text() + "\n[verifier]\ntimeout_sec = 1800\n")
+    _, digest = inspect_task(task)
+    env = HarborSandbox(task, digest, tmp_path / "logs", verifier_timeout=None)
+    assert env.verifier_timeout == 1800

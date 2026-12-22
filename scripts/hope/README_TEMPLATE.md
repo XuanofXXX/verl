@@ -11,6 +11,7 @@
 - `TOTAL_TRAINING_STEPS` 非空时按步数运行；否则使用 `TOTAL_TRAINING_EPOCHS`，两者均未设置时默认 500 步。
 - `ENABLE_THINKING` 留空时沿用模型模板；设置 true/false 时同时传给数据长度计算和 AgentLoop chat template。
 - thinking 模式可设 `THINK_FORMAT_PENALTY=1.0`。规则奖励或奖励模型打分后，末轮助手回复格式错误扣 1 分，格式正确扣 0 分。有效格式要求一对 think 标签，思考和闭合后的正文均非空，支持模板预填起始标签。默认关闭。V1 日志记录 `reward/think_format_valid_ratio`，轨迹记录格式分 `think_format_reward` 和原任务 `acc`。
+- Qwen3.5 Code 和 Math bypass（含 R3）入口默认启用 `THINK_FORMAT_CORRECT_ONLY=true`，要求判题返回二元 `acc`。默认 `THINK_FORMAT_PENALTY=0.1`，答对且格式错误才扣分。仅使用这两项时，正确合规、正确不合规、错误分别得 1、0.9、0 分。默认按 `reward` 过滤同分组。复现 Math bypass 旧配置还需设置 `FILTER_GROUPS_METRIC=acc`。恢复旧格式扣分需同时设置 `THINK_FORMAT_CORRECT_ONLY=false` 和 `THINK_FORMAT_PENALTY=1.0`。
 - `FILTER_GROUPS_ENABLE` 默认 true，`FILTER_GROUPS_METRIC` 默认 acc；关闭过滤可设 false。
 - 默认 actor CP=8、rollout TP=2/DP=4/EP=8。实验脚本可覆盖，须与节点 GPU 数和模型兼容。
 - `LOG_PROB_MAX_TOKEN_LEN_PER_GPU` 控制 Actor 重算 old log prob 和 Ref 计算 log prob 的每卡 token 上限。

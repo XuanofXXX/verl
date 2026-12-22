@@ -1,0 +1,18 @@
+defaults:
+  - ppo_tmax
+  - _self_
+
+trainer:
+  use_v1: true
+
+actor_rollout_ref:
+  rollout:
+    multi_turn:
+      format: qwen3_coder
+    agent:
+      default_agent_loop: efe
+      agent_loop_config_path: ${oc.env:EFE_AGENT_CONFIG}
+      num_workers: 1
+
+efe:
+  sandbox: {}

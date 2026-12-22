@@ -41,10 +41,21 @@ def _run_judge(judge, code, cases):
             return process.returncode == 0 and verdict.read_text() == "passed"
 
 
-def compute_score(data_source, solution_str, ground_truth, extra_info=None, *, livecodebench_judge, **kwargs):
+def compute_score(
+    data_source,
+    solution_str,
+    ground_truth,
+    extra_info=None,
+    *,
+    livecodebench_judge,
+    require_think_close=False,
+    **kwargs,
+):
     from examples.codecontests.local_reward import compute_score as codecontests_score
     from examples.codecontests.local_reward import evaluation_slot
-    from examples.codecontests.local_scoring import extract_code
+    from examples.codecontests.local_scoring import extract_code, final_answer
+
+    solution_str = final_answer(solution_str, require_think_close=require_think_close)
 
     if data_source in ("codecontests", "codecontests_valid", "codecontests_test"):
         return codecontests_score("codecontests", solution_str, ground_truth, extra_info, **kwargs)

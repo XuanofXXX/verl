@@ -89,7 +89,28 @@ ME2B 缓存快照不会保留 `/tmp` 安装脚本：构建器将这类脚本 COP
 
 ### Qwen3.5 Agentic 的 4000 题配置
 
-从仓库根目录执行一次准备。中断后重复同一命令即可续跑。
+Qwen3.5 的 `DATA=agentic` 把 4000 道 TMax 题全部用于训练。V1 的 `data.val_files`
+只读取 Terminal-Bench 2 测试集。已有合格题库时，在仓库根目录离线生成训练与测试文件即可。
+
+```bash
+.venv/bin/python -m examples.tmax.prepare_agentic
+.venv/bin/python -m examples.tmax.configure_me2b --preflight data/tmax_me2b/pool4000/agentic/agent_loop.yaml --train-batch-size 16
+bash scripts/hope/qwen35/agentic_grpo_a2r2_muon_64bs.sh --check
+```
+
+[离线准备程序](prepare_agentic.py)在题库的 `agentic/` 子目录生成 `train.parquet` 和
+`test.parquet`。对于已有的 3600/400 分割，原训练题后追加原验证题，统一标为 train
+并重编索引，保留历史文件。预检按任务哈希和去除首尾空白的指令检查重复。
+
+测试使用 `benchmark/terminal-bench-2` 以及
+`benchmark/harbor_me2b/runs/qwen35-full89-262k-infra-fixed/templates.json` 中已构建的固定模板。
+可用 `--template-map` 指定另一份模板清单。当前 89 题中排除 3 道生物序列构建题和 4 道
+攻击性安全任务，剩余 82 题按目录名排序。测试走独立的 `terminal_bench_2` agent，
+不占用 TMax 模板池。它复用训练的 Bash 交互方式和时限，由各题原始 verifier 计分。
+默认每 10 步测试一次，每题采样 2 次。指标标注为 `terminal_bench_2`，
+仅用于比较同一子集和配置下的模型，不能作为官方全量成绩或直接对比历史 Terminus-2 评测。
+
+只有需要重新构建 TMax 题库时才运行以下命令。中断后可重复执行。
 
 ```bash
 bash scripts/hope/qwen35/prepare_tmax_pool4000.sh
@@ -98,18 +119,18 @@ bash scripts/hope/qwen35/prepare_tmax_pool4000.sh
 [准备脚本](../../scripts/hope/qwen35/prepare_tmax_pool4000.sh)从本机向 ME2B 提交临时模板构建并逐题运行 verifier。
 首次准备会为本批入选题目执行构建和验收，平台可复用已有构建层。池满时回收空闲模板，结束时清池。
 进度在 `data/tmax_me2b/pool4000/preparation.json`。同目录已有 `candidates.json` 时，脚本沿用这份候选名单，
-续跑时准备程序会校验其哈希。4000 题重新划分训练与验证集。本次候选名单排除了 `subset100` 与 `pool500` 的验证提示。
+续跑时准备程序会校验其哈希。本次候选名单排除了 `subset100` 与 `pool500` 的验证提示。
 
 | 参数 | 当前值 | 作用 |
 | --- | --- | --- |
-| `--count`、`--valid-size`、`--max-candidates` | 4000、400、8000 | 目标为 3600 训、400 验。候选不足或达到检查上限会报错。 |
+| `--count`、`--valid-size`、`--max-candidates` | 4000、0、8000 | 全部 4000 题入训。候选不足或达到检查上限会报错。 |
 | `--pool-capacity`、`--workers` | 64、2 | 启用动态模板池，最多同时持有 64 个题目模板，最多 2 路构建。准备程序会把两项写入训练用的 agent 配置。 |
 | `--max-concurrent` | 50 | 每个 agent worker 最多 50 条活动轨迹。[V1 训练配置](../../verl/trainer/config/ppo_tmax.yaml)默认有 2 个 worker，单作业最多 100 条。 |
 
 [Qwen3.5 公共入口](../../scripts/hope/qwen35/run_qwen35.sh)的 `DATA=agentic` 默认读取 `data/tmax_me2b/pool4000`。
 准备程序生成的 `trainer.yaml` 选择 `PooledTMaxDataset`，由 DataLoader 按取题顺序预构建。
-准备完成后可运行 `bash scripts/hope/qwen35/agentic_grpo_a2r2_muon_64bs.sh --check` 检查训练配置。
-需要运行其他已准备好的题库时，显式设置 `TMAX_DATA_DIR`。
+使用其他已验收的题库时，设置 `TMAX_DATA_DIR` 并先执行
+`.venv/bin/python -m examples.tmax.prepare_agentic --pool "$TMAX_DATA_DIR"`。
 
 ### 其他池容量示例
 
@@ -198,6 +219,17 @@ runtime 配置排除 `.venv-harbor`、数据集和 benchmark 产物，避免打�
 600 秒，可通过 `TMAX_COMMAND_TIMEOUT`、`TMAX_EPISODE_TIMEOUT`、
 `TMAX_VERIFIER_TIMEOUT` 覆盖。评分使用显式 `verifier_timeout_override`，不再被
 原任务 120 秒的上限截断；这是训练预算调整，不代表原始 benchmark 时限下的成绩。
+
+混合 Agentic 作业里，`TMAX_VERIFIER_TIMEOUT` 仅控制 TMax。对
+`data_source=terminal_bench_2`，判分直接使用每题 task.toml 的 verifier.timeout_sec，
+不套用 sandbox 的 600 秒上限。命令与作答时间仍采用启动参数。
+V1 在 `val-aux/terminal_bench_2/` 记录 `episode_timeout_rate`、`verifier_timeout_rate`
+和 `valid_return_rate`。分母均为本次计划的采样条数，有效返回包含判分为零的样本。
+作答超时后仍执行判分，因此三率可重叠。失败时没有奖励行，worker 会在
+`trials/timeouts/<step>/<phase>/` 记录超时会话，汇总时仅统计本轮派发的 uid 和 session。
+[双机只验证入口](../../scripts/hope/qwen35/agentic_eval.sh) 默认加载 Base，指定
+`EVAL_CKPT` 为 global_step_N 目录可复测已保存的权重。
+
 预检完成后直接使用数据目录中的固定 trainer、agent 和 runtime YAML，不再生成运行配置。
 PPO、GRPO 实验脚本通过 `EXTRA` 数组向模板传递 Hydra 参数，集中指定数据路径、
 agent 配置路径及 `tmax.sandbox` 下的超时和日志目录。主配置随 Ray 请求传递到

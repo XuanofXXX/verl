@@ -1,0 +1,27 @@
+tools:
+  - class_name: examples.codecontests.livecodebench_tools.LiveCodeBenchExecutionTool
+    config:
+      type: native
+      timeout: 5
+      total_timeout: 30
+      queue_timeout: 600
+      memory_limit_mb: 1024
+      output_limit_mb: 1
+      diagnostic_chars: 512
+      max_code_chars: 65536
+    tool_schema:
+      type: function
+      function:
+        name: run_codecontests_tests
+        description: >-
+          Execute Python 3 on the public examples in this problem. Use stdin/stdout
+          or class Solution as requested in the statement. Returns pass counts and
+          the first failure's input, expected output, stdout and truncated stderr.
+          Example output is compared literally. Hidden tests are never available.
+        parameters:
+          type: object
+          properties:
+            code:
+              type: string
+              description: Complete Python 3 source without Markdown fences.
+          required: [code]

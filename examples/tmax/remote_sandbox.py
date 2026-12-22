@@ -21,7 +21,7 @@ class RemoteHarborSandbox:
         self.broken = False
         self.cleanup_timeout = float(sandbox.get("cleanup_timeout", 120))
         self.command_timeout = float(sandbox.get("command_timeout", 60))
-        self.verifier_timeout = float(sandbox.get("verifier_timeout_override") or sandbox.get("verifier_timeout", 600))
+        self.verifier_timeout = sandbox.get("verifier_timeout_override") or sandbox.get("verifier_timeout", 600)
         self.diagnostic_timeout = float(sandbox.get("diagnostic_timeout", 30))
 
     async def _call(self, method, **params):
@@ -33,7 +33,8 @@ class RemoteHarborSandbox:
                 raise RuntimeError("Harbor subprocess exited; inspect the worker stderr")
             response = json.loads(line)
             if "error" in response:
-                raise RuntimeError(
+                error = TimeoutError if method == "verify" and response["error"] == "TimeoutError" else RuntimeError
+                raise error(
                     f"Harbor {method} failed: {response['error']}; trial_dir={response.get('trial_dir')}"
                 )
             return response["result"]
@@ -63,7 +64,7 @@ class RemoteHarborSandbox:
             result = await self._call("start", config=self.request)
         self.episode_timeout = result["episode_timeout"]
         self.command_timeout = result.get("command_timeout", self.command_timeout)
-        self.verifier_timeout = result.get("verifier_timeout", self.verifier_timeout)
+        self.verifier_timeout = float(result.get("verifier_timeout", self.verifier_timeout))
         self.diagnostic_timeout = result.get("diagnostic_timeout", self.diagnostic_timeout)
         self.paths = SimpleNamespace(trial_dir=Path(result["trial_dir"]))
 

@@ -274,13 +274,17 @@ def run(args, root, output, template_pool=None):
         ],
         check=True,
     )
+    agent_config = output / "agent_loop.yaml"
+    if getattr(args, "terminal_bench", False):
+        subprocess.run([python, "-m", "examples.tmax.prepare_agentic", "--pool", str(output)], check=True)
+        agent_config = output / "agentic/agent_loop.yaml"
     subprocess.run(
         [
             python,
             "-m",
             "examples.tmax.configure_me2b",
             "--preflight",
-            str(output / "agent_loop.yaml"),
+            str(agent_config),
             "--train-batch-size",
             str(min(32, args.count - args.valid_size)),
         ],
@@ -300,6 +304,7 @@ if __name__ == "__main__":
     parser.add_argument("--base", default="ubuntu-22")
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--valid-size", type=int, default=10)
+    parser.add_argument("--terminal-bench", action="store_true", help="Train on the entire pool and test on TB2")
     parser.add_argument(
         "--pool-capacity", type=int, default=0, help="Bound temporary templates during qualification and training"
     )
@@ -311,10 +316,13 @@ if __name__ == "__main__":
     parser.add_argument("--attempts", type=int, default=3)
     parser.add_argument("--max-candidates", type=int, default=400)
     args = parser.parse_args()
+    if args.terminal_bench:
+        args.valid_size = 0
     if (
         args.pool_capacity < 0
         or args.count <= args.valid_size
-        or min(args.valid_size, args.workers, args.attempts, args.max_turns, args.max_concurrent) < 1
+        or args.valid_size < 0
+        or min(args.workers, args.attempts, args.max_turns, args.max_concurrent) < 1
     ):
-        parser.error("Require count > valid-size > 0 and positive workers/attempts")
+        parser.error("Require count > valid-size >= 0 and positive workers/attempts")
     prepare(args)

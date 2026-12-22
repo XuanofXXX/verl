@@ -522,3 +522,40 @@ async def test_routing_misalignment_is_not_silently_accepted():
     with pytest.raises(RuntimeError, match="routing capture"):
         await run(agent)
     assert Environment.instances[0].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["tmax", "terminal_bench_2"])
+async def test_terminal_verifier_limits_and_failure_metrics(tmp_path, monkeypatch, source):
+    from examples.tmax.validation import terminal_metrics
+
+    agent = make_agent(sandbox={"log_dir": str(tmp_path), "verifier_timeout_override": 120, "verifier_timeout": 600})
+    options = {}
+
+    def create(*args, **kwargs):
+        options.update(kwargs)
+        return Environment()
+
+    async def timeout(self):
+        raise TimeoutError
+
+    agent.sandbox_class = create
+    monkeypatch.setattr(Environment, "verify", timeout)
+    kwargs = dict(data_source=source, global_steps=40, uid="current", session_id=1)
+    with pytest.raises(TimeoutError):
+        await agent.run(
+            {"logprobs": True},
+            raw_prompt=[{"role": "user", "content": "solve"}],
+            extra_info={"task_dir": "fake", "task_sha256": "fake"},
+            **kwargs,
+        )
+    if source == "tmax":
+        assert options["verifier_timeout_override"] == 120
+        assert not (tmp_path / "timeouts").exists()
+        return
+    assert "verifier_timeout_override" not in options and options["verifier_timeout"] is None
+    agent._record_timeout(kwargs, "episode")
+    agent._record_timeout(dict(kwargs, uid="previous"), "episode")
+    rates = terminal_metrics(tmp_path, 40, {(source, "current"): 2}, [source], {"acc": [0.0]})
+    names = ("episode_timeout", "verifier_timeout", "valid_return")
+    assert rates == {f"val-aux/{source}/{key}_rate": 0.5 for key in names}

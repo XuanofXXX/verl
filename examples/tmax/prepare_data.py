@@ -56,11 +56,13 @@ def prepare(tasks_root, output_dir, report_path, valid_size=128, seed=42, allow_
                 },
             }
         )
-    if valid_size < 1 or len(rows) <= valid_size:
+    if valid_size < 0 or len(rows) <= valid_size:
         raise ValueError(f"Need more than valid_size={valid_size} qualified unique tasks; found {len(rows)}")
     rows.sort(key=lambda r: hashlib.sha256(f"{seed}:{r['extra_info']['task_sha256']}".encode()).hexdigest())
     output.mkdir(parents=True, exist_ok=True)
     for split, records in (("valid", rows[:valid_size]), ("train", rows[valid_size:])):
+        if not records:
+            continue
         for index, record in enumerate(records):
             record["extra_info"].update(index=index, split=split)
         pd.DataFrame(records).to_parquet(output / f"{split}.parquet", index=False)

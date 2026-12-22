@@ -12,5 +12,7 @@ class PooledTMaxDataset(RLHFDataset):
 
     def __getitem__(self, item):
         row = super().__getitem__(item)
-        prefetch(self.config.pool_log_dir, row["extra_info"]["task_sha256"])
+        # V1 uses the same dataset class for test rows with fixed ME2B templates.
+        if row.get("agent_name", "tmax") == "tmax":
+            prefetch(self.config.pool_log_dir, row["extra_info"]["task_sha256"])
         return row

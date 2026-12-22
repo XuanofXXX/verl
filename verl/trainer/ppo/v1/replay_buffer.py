@@ -21,6 +21,7 @@ import transfer_queue as tq
 from omegaconf import DictConfig
 from transfer_queue import KVBatchMeta
 
+from verl.trainer.ppo.raw_rollout import RAW_ROLLOUT_COUNTS, group_counts
 from verl.utils.skip import SkipManager
 from verl.utils.transferqueue_cleanup import kv_clear_storage_first
 
@@ -49,8 +50,8 @@ def _accumulate_eviction_metrics(acc: dict, new: dict, stale_count: int) -> None
             acc[key] = max(acc.get(key, value), value)
         elif key.endswith("/evicted_samples_staleness/min"):
             acc[key] = min(acc.get(key, value), value)
-        elif key == DAPO_FILTERED_REWARD_COUNTS_KEY:
-            # Dict-valued diagnostic: merge {metric_value: count} across poll iterations.
+        elif key in (DAPO_FILTERED_REWARD_COUNTS_KEY, RAW_ROLLOUT_COUNTS):
+            # Merge sufficient statistics across poll iterations before computing ratios.
             merged = Counter(acc.get(key, {}))
             merged.update(value)
             acc[key] = dict(merged)
@@ -129,6 +130,7 @@ class ReplayBuffer:
         filter_groups_metric (str, optional): DAPO group-filtering metric. ``"reward"`` reads the canonical
             pre-KL reward from ``rm_scores``; other names read each trajectory's
             ``extra_fields.reward_extra_info``. ``None`` disables DAPO filtering.
+        track_raw_rollouts (bool): Collect pre-filter reward and accuracy statistics for DAPO.
         train_batch_size (int, optional): Prompt count represented by one Sync DAPO in-flight batch.
         gen_batch_size (int, optional): Dataloader fetch granularity for refill dispatches.
         max_inflight_gen_batches (int): Maximum Sync DAPO prompt batches concurrently pending or running.
@@ -153,6 +155,7 @@ class ReplayBuffer:
         max_inflight_gen_batches: int = 1,
         sync_refill_failed_groups: bool = False,
         max_filtered_prompts_per_step: int = 0,
+        track_raw_rollouts: bool = False,
     ):
         self.trainer_mode = trainer_mode
         self.trainer_config = trainer_config
@@ -166,6 +169,8 @@ class ReplayBuffer:
         self.refill_fn = refill_fn
         self.math_curriculum = None
         self.filter_groups_metric = filter_groups_metric
+        self.track_raw_rollouts = track_raw_rollouts and filter_groups_metric is not None
+        self._raw_groups: dict[str, dict[str, Counter]] = defaultdict(dict)
         self.train_batch_size = train_batch_size
         self.gen_batch_size = gen_batch_size
         self.max_inflight_gen_batches = max_inflight_gen_batches
@@ -282,6 +287,18 @@ class ReplayBuffer:
             self.prompt_global_steps[partition_id].pop(uid, None)
             self._dapo_classification_cache[partition_id].pop(uid, None)
 
+    def _record_raw_groups(self, partition_id: str, uids: set[str], metrics: dict) -> None:
+        """Charge groups to the step that consumes them, never to speculative availability checks."""
+        if not self.track_raw_rollouts or partition_id == "val" or not uids:
+            return
+        counts = Counter(metrics.get(RAW_ROLLOUT_COUNTS, {}))
+        for uid in uids:
+            if uid in self.failure_keys[partition_id]:
+                counts["failed"] += 1
+            else:
+                counts.update(self._raw_groups[partition_id].pop(uid))
+        metrics[RAW_ROLLOUT_COUNTS] = dict(counts)
+
     def _dapo_filtered_keys(self, partition_id: str) -> tuple[set[str], Counter]:
         """Finished groups whose configured DAPO metric is identical across all trajectories.
 
@@ -296,6 +313,7 @@ class ReplayBuffer:
         classification_cache = self._dapo_classification_cache[partition_id]
         for uid in classification_cache.keys() - finished_uids:
             del classification_cache[uid]
+            self._raw_groups[partition_id].pop(uid, None)
 
         new_finished_uids = finished_uids - classification_cache.keys()
         trajectory_keys = [key for key in self.partitions[partition_id] if key.split("_")[0] in new_finished_uids]
@@ -306,8 +324,8 @@ class ReplayBuffer:
         curriculum = self.math_curriculum
         if trajectory_keys:
             fields = ["rm_scores"] if use_canonical_reward else ["extra_fields"]
-            if curriculum is not None:
-                fields.append("extra_fields")
+            if self.track_raw_rollouts or (curriculum is not None and use_canonical_reward):
+                fields = ["rm_scores", "extra_fields"]
             data = tq.kv_batch_get(
                 keys=trajectory_keys,
                 partition_id=partition_id,
@@ -335,13 +353,26 @@ class ReplayBuffer:
                 f"{sorted(missing_metric_uids)[:5]}"
             )
 
-        if curriculum is not None and trajectory_keys:
+        if (self.track_raw_rollouts or curriculum is not None) and trajectory_keys:
+            # Reuse the classification read. Pre-KL scores can differ from the filter metric.
             accuracy = defaultdict(list)
             for key, extra in zip(trajectory_keys, data["extra_fields"], strict=True):
-                info = getattr(extra, "data", extra).get("reward_extra_info", {})
-                accuracy[key.split("_")[0]].append(info.get("acc"))
+                fields = getattr(extra, "data", extra)
+                info = fields.get("reward_extra_info") if isinstance(fields, dict) else None
+                accuracy[key.split("_")[0]].append(info.get("acc") if isinstance(info, dict) else None)
+            scores = metrics_by_uid
+            if self.track_raw_rollouts and not use_canonical_reward:
+                scores = defaultdict(list)
+                for key, reward in zip(trajectory_keys, data["rm_scores"], strict=True):
+                    scores[key.split("_")[0]].append(float(reward.sum().item()))
             for uid in new_finished_uids:
-                curriculum.observe(uid, metrics_by_uid[uid], accuracy[uid])
+                acc = accuracy[uid]
+                if self.track_raw_rollouts:
+                    self._raw_groups[partition_id][uid] = group_counts(
+                        scores[uid], acc if any(x is not None for x in acc) else None
+                    )
+                if curriculum is not None:
+                    curriculum.observe(uid, metrics_by_uid[uid], acc)
 
         for uid in new_finished_uids:
             values = metrics_by_uid[uid]
@@ -358,7 +389,7 @@ class ReplayBuffer:
             self._filter_budget_step[partition_id] = global_steps
             self._filtered_prompts_per_step[partition_id] = 0
         remaining = self.max_filtered_prompts_per_step - self._filtered_prompts_per_step[partition_id]
-        if remaining <= 0 and self.math_curriculum is None:
+        if remaining <= 0 and self.math_curriculum is None and not self.track_raw_rollouts:
             return set(), Counter()
         # Even after the eviction cap, finished groups must update future prompt selection.
         dapo_uids, dapo_counts = self._dapo_filtered_keys(partition_id)
@@ -434,6 +465,7 @@ class ReplayBuffer:
         if failed_uids:
             metrics[f"{prefix}/rollout_failure/evicted_samples"] = len(failed_uids)
 
+        self._record_raw_groups(partition_id, evicted_uids, metrics)
         self._clear_groups(partition_id, evicted_uids)
         if dapo_uids and self.max_filtered_prompts_per_step:
             self._filtered_prompts_per_step[partition_id] += len(dapo_uids)
@@ -579,6 +611,7 @@ class ReplayBuffer:
 
                 # Sync remains bufferless: all speculative requests are drained, then surplus is discarded.
                 if dapo_enabled:
+                    self._record_raw_groups(partition_id, sampleable_keys, eviction_metrics)
                     surplus_uids = sampleable_keys - set(selected_prompt_uids)
                     if surplus_uids:
                         self._clear_groups(partition_id, surplus_uids)
@@ -696,4 +729,5 @@ class ReplayBufferAsync(ReplayBuffer):
                 f"threshold={self.max_off_policy_threshold}"
             )
 
+        self._record_raw_groups(partition_id, set(selected_prompt_uids), eviction_metrics)
         return self._materialize_batch(partition_id, selected_prompt_uids, partition_snapshot), eviction_metrics

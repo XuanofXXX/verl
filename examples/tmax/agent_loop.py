@@ -84,6 +84,10 @@ class TMaxAgentLoop(AgentLoopBase):
         info = kwargs["extra_info"]
         async with worker_slots(self.max_concurrent):
             options = dict(self.sandbox_config)
+            if kwargs.get("data_source") == "terminal_bench_2":
+                # Neither the TMax override nor the generic sandbox cap applies to TB2.
+                options.pop("verifier_timeout_override", None)
+                options["verifier_timeout"] = None
             if self.sandbox_backend == "me2b" and not options.get("template_pool"):
                 if not info.get("template"):
                     raise ValueError("ME2B training data must be qualified on a pinned template")
@@ -123,6 +127,18 @@ class TMaxAgentLoop(AgentLoopBase):
                     if not failed:
                         raise
                     logger.exception("Sandbox cleanup failed after a rollout error")
+
+    def _record_timeout(self, kwargs, phase):
+        # A failed verifier produces no queue row. Preserve its outcome for V1 validation.
+        root = self.sandbox_config.get("log_dir")
+        if not root or kwargs.get("data_source") != "terminal_bench_2":
+            return
+        try:
+            folder = Path(root) / "timeouts" / str(int(kwargs["global_steps"])) / phase
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / f"{Path(str(kwargs['uid'])).name}_{int(kwargs['session_id'])}").touch()
+        except (OSError, KeyError, ValueError):
+            logger.warning("Could not record %s timeout", phase, exc_info=True)
 
     async def _episode(self, env, sampling_params, priority, kwargs):
         deadline = asyncio.get_running_loop().time() + env.episode_timeout
@@ -243,6 +259,8 @@ class TMaxAgentLoop(AgentLoopBase):
                 break
             tokens, mask, logprobs, messages = merged.token_ids, next_mask, next_logprobs, updated
 
+        if reason == "episode_timeout":
+            self._record_timeout(kwargs, "episode")
         if completed is None:
             raise TimeoutError("TMax episode ended before any model response completed")
         # A timed-out generation may follow newly appended tool context. Keep
@@ -252,7 +270,11 @@ class TMaxAgentLoop(AgentLoopBase):
         record_event(env, event="verify", stop_reason=reason, terminal_calls=calls, terminal_turns=turns)
         # Verification owns a separate deadline; solving must not consume it.
         with simple_timer("compute_score", metrics):
-            score = await env.verify()
+            try:
+                score = await env.verify()
+            except TimeoutError:
+                self._record_timeout(kwargs, "verifier")
+                raise
         record_event(env, event="completed", stop_reason=reason, reward=score)
         if routes is not None:
             # vLLM may return uint8 routes; the missing-route sentinel must stay signed.

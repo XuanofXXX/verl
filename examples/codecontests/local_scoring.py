@@ -19,6 +19,14 @@ import re
 from examples.codecontests.local_runner import check_correctness
 
 
+def final_answer(completion: str, *, require_think_close: bool) -> str:
+    """Qwen can open <think> in the prompt, outside the generated text."""
+    _, closed, answer = completion.rpartition("</think>")
+    if (require_think_close and not closed) or "<think>" in answer:
+        return ""
+    return answer
+
+
 def extract_code(completion):
     blocks = re.findall(r"```python\s*\n(.*?)```", completion, flags=re.DOTALL | re.IGNORECASE)
     return blocks[-1].strip() if blocks else None

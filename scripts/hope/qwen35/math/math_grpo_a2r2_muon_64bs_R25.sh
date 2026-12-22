@@ -1,29 +1,28 @@
-
 #!/usr/bin/env bash
-# Submit with 3 workers. Reports go to <experiment>/nsys/actor_rank<R>_<PID>.nsys-rep.
+# Qwen3.5 math GRPO with R2.5 and token TIS, 2 Actor nodes and 2 rollout nodes.
 set -euo pipefail
 
 export VERL_DIR=${VERL_DIR:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl}
 export ACTOR_NNODES=2 ROLLOUT_NNODES=2
 export TRAINER_MODE=${TRAINER_MODE:-separate_async}
-export RUN_PREFIX=math_grpo_muon_64bs
-export ROUTING_REPLAY_MODE=R3
+export ROUTING_REPLAY_MODE=R2.5
+export RUN_PREFIX=math_grpo_muon_64bs_r2.5 
+export WANDB_EXTRA_TAGS=r25
+export ROUTING_REPLAY_MARGIN=${ROUTING_REPLAY_MARGIN:-0.01}
+export ROUTING_REPLAY_LOCK_OLD=${ROUTING_REPLAY_LOCK_OLD:-false}
 
 export DATA=math
-export NUM_WARMUP_BATCHES=1
+export NUM_WARMUP_BATCHES=10
 export ROLLOUT_MAX_NUM_SEQS=256
-export SOFT_OVERLONG_PUNISHMENT=true
-export FILTER_GROUPS_METRIC=reward
+
 export FILTER_GROUPS_ENABLE=true
-export MAX_RESPONSE_LENGTH=$((20 * 1024))
+export MAX_RESPONSE_LENGTH=$((32 * 1024))
+export PPO_MINI_BATCH_SIZE=8
+export PARAMETER_SYNC_STEP=2
+# export ACTOR_UPDATE_MAX_TOKEN_LEN_PER_GPU=14336
 
-export PPO_MINI_BATCH_SIZE=16
-export PARAMETER_SYNC_STEP=4
-# Keep explicit shared budgets (including auto) and the existing log-prob budget.
-export ACTOR_UPDATE_MAX_TOKEN_LEN_PER_GPU=12288
 export LOGPROB_DECOMPOSITION_INTERVAL=1
-
-# Both experiments measure route drift, including the non-replay baseline.
+export ACTOR_CP=4
 
 ########## Optimizer ##########
 export ACTOR_OPTIMIZER=muon
@@ -45,21 +44,11 @@ export MUON_TP_MODE=${MUON_TP_MODE:-duplicated}
 
 
 args=()
-# Opt in after inspecting the benchmark. Propagate the shared path to Ray workers.
-# tuned_args=()
-# if [[ -n ${VLLM_TUNED_CONFIG_FOLDER:-} ]]; then
-#     [[ -d "$VLLM_TUNED_CONFIG_FOLDER" ]] || { echo "Missing MoE config directory: $VLLM_TUNED_CONFIG_FOLDER" >&2; exit 1; }
-#     tuned_args+=("++ray_kwargs.ray_init.runtime_env.env_vars.VLLM_TUNED_CONFIG_FOLDER='${VLLM_TUNED_CONFIG_FOLDER}'")
-# fi
-
 if [[ ${1:-} == --check ]]; then
     args+=(--check)
     shift
 else
     nsys --version
 fi
-args+=("actor_rollout_ref.actor.optim.muon_extra_scale_factor=${MUON_EXTRA_SCALE_FACTOR}"
-    "++trainer.v1.sampler.sampler_kwargs.math_curriculum.penalized_keep=${PENALIZED_KEEP:-0.5}"
-    "++trainer.v1.sampler.sampler_kwargs.math_curriculum.wrong_keep=${WRONG_KEEP:-0.25}"
-)
+args+=("actor_rollout_ref.actor.optim.muon_extra_scale_factor=${MUON_EXTRA_SCALE_FACTOR}")
 exec bash "$VERL_DIR/scripts/hope/qwen35/run_qwen35.sh" "${args[@]}" "$@"

@@ -13,13 +13,13 @@ export LOGPROB_DECOMPOSITION_INTERVAL=1
 export LOGPROB_DECOMPOSITION_SAMPLE_FRACTION=0.125
 ```
 
-`INTERVAL=1` 表示每个 trainer 全局步都观测，`N` 表示每 N 个全局步观测一次。采样比例取值为 $(0,1]$。实验需要启用 rollout 路由记录和 `rollout.calculate_log_probs`，并设置 `algorithm.rollout_correction.bypass_mode=false`。[模板配置](../../scripts/hope/qwen3_30a3b_template.sh)
+`INTERVAL=1` 表示每个 trainer 全局步都观测，`N` 表示每 N 个全局步观测一次。采样比例取值为 $(0,1]$。实验需要启用 rollout 路由记录和 `rollout.calculate_log_probs`，非 V1 训练和 R2.5 还需设置 `algorithm.rollout_correction.bypass_mode=false`。[模板配置](../../scripts/hope/qwen3_30a3b_template.sh)
 
 ## 四个值和权重时点
 
 ### 原算法使用 R2.5 时如何比较
 
-[R2.5](r25_router_replay_zh.md) 的两种锁定设置均取实际训练路由的分数作为 $a$。额外对照始终使用严格 rollout 路由。因而 `routing`、`staleness_diff` 和 `token_flip/` 的训练侧都包含 margin 的影响。锁定时 new 沿用 old 选中的 ID。关闭诊断可保留每次 old 评分和 new 更新各一次前向的预算。
+[R2.5](r25_router_replay_zh.md) 的两种锁定设置均取实际训练路由的分数作为 $a$。额外对照始终使用严格 rollout 路由。因而 `routing`、`policy_update_log_ratio` 和 `token_flip/` 的训练侧都包含 margin 的影响。锁定时 new 沿用 old 选中的 ID。关闭诊断可保留每次 old 评分和 new 更新各一次前向的预算。
 
 ### 原算法使用 native 路由时如何比较
 
@@ -34,7 +34,30 @@ $c$ 在计算正常 old log prob 时，用当时驻留的周期起点权重额�
 抽样比例决定哪些轨迹报告 $R,S,D$ 和交叉项；因为要保留全量 $b-d$ 和分组 $c-d$，调低比例不会减少这两次 replay。
 可以调大 interval 来降低开销。
 
-### 三种训练路由的 staleness log ratio
+### V1 全层 R3 下的 bypass 诊断
+
+`BYPASS_MODE=true`、`ROUTING_REPLAY_MODE=R3`、`LOGPROB_DECOMPOSITION_INTERVAL=1` 可以同时开启。
+PPO 仍用 rollout 分数 $d$ 作分母，实际对数比为 $a-d$。观测步在同步周期起点仅做一次全批严格回放，
+将 response 分数 $c$ 单独写入 `r3_old_replay_log_probs`。训练前向复用 $a=b$，诊断时 $f=c$，
+所以 `routing` 和 `routing_old` 为零，`policy_update_log_ratio` 等于 `parameter`。
+当前权重的原生路由差异看抽样的 `native_minus_replay`。降低抽样比例只能减少当期 native 前向的工作量。
+separate_async 后续本地步仍需临时恢复周期起点权重，调大观测间隔可减少快照和回放开销。
+
+### V1 原生路由下的 bypass 诊断
+
+[数学脚本](../../scripts/hope/qwen35/math/math_grpo_a2r2_muon_64bs_bypass.sh) 使用
+`BYPASS_MODE=true`、`ROUTING_REPLAY_MODE=disabled` 和 `LOGPROB_DECOMPOSITION_INTERVAL=1`。
+PPO 始终使用 rollout 分数 $d$ 作为分母，实际训练对数比是 $a-d$，对应抽样的 `total`。
+为与普通 GRPO 对照，下文的 $f$ 在 bypass 下取周期起点的 native 诊断分数。
+`policy_update_log_ratio` 仍然衡量 $a-f$，`routing_old` 衡量 $f-c$。不计算 TIS 的 `token_flip/`。
+
+观测步在周期起点权重上做全批 native 和严格 replay 两次只读前向。Actor 仅将 response 分数
+`r3_old_native_log_probs`、`r3_old_replay_log_probs` 写入 TransferQueue。
+每次 optimizer 更新前另做全批 replay 得到 $b$。separate_async 保持边采样边更新，后续本地步
+通过 CPU 快照临时恢复周期起点权重，诊断完恢复当前权重。采样比例只控制统计范围。
+调大 interval 可减少前向和权重搬运开销，设为 0 可完全关闭这组诊断。
+
+### 三种训练路由的策略更新比值
 
 对同一上下文和生成 token，定义
 $e=\pi_{\rm new}(y\mid x,z_{\rm new})/\pi_{\rm old}(y\mid x,z_{\rm old})$。
@@ -43,17 +66,23 @@ $e=\pi_{\rm new}(y\mid x,z_{\rm new})/\pi_{\rm old}(y\mid x,z_{\rm old})$。
 它衡量当前 Actor 相对 old Actor 的变化。rollout 生成版本相对周期起点的差异仍看
 `async_stale_system_diff`。全层 R3 中，两端均走严格回放，抽样的 $\log e$ 与 $b-c$ 使用相同的分数。R2.5 和原生训练使用各自的实际 old 分数；额外的 old replay 分数仅用于 $c$。
 
-**直接比较 `r3_logprob/staleness_diff/token/rms` 和 `r3_logprob/parameter/token/rms`。**
+令 $f$ 为训练实际使用的 old log prob，$c$ 为同一权重下严格回放 rollout 路由的 old log prob。
+对同一抽样 token，`routing_old` 取 $f-c$，即实际 old 概率除以 old 回放概率的对数。
+全层 R3 下 $c=f$，该项为零。原生和 R2.5 复用 `r3_old_replay_log_probs` 和 `old_log_probs`，无需额外前向。
+逐 token 有 $a-f=(a-b)+(b-c)-(f-c)$，即
+`policy_update_log_ratio = routing + parameter - routing_old`。不能将各项 RMS 直接相加减。
+
+**直接比较 `r3_logprob/policy_update_log_ratio/token/rms` 和 `r3_logprob/parameter/token/rms`。**
 两者使用同一批抽样轨迹、同一有效 token 掩码、同一更新时点和同一套统计。
 前者取 $\log e$，沿用训练配置为 new 和 old 选定的路由。后者取 $b-c$，两次都固定 rollout 路由。
 两策略打分一致时，对数差 RMS 为 0。sequence 先在行内对有效 token 的有符号差值求和，再跨行统计。
 若要看全量对数差，使用 `r3_logprob/staleness_log_diff`。
 
-**历史曲线迁移**。旧版 V1 全层 R3 的 `routing` 可与新指标 `native_minus_replay` 对照。旧版 `total` 和涉及 routing、total 的交叉项使用 native 分数，不能与新值直接拼接。旧 DataProto 指标还使用了更新后的权重。旧版 `staleness_diff` 记录全量概率比，现移至 `staleness_ratio`。
-旧版如有 `staleness_log_diff_sampled`，可用它对照新版 `staleness_diff`。
+**历史曲线迁移**。旧版 V1 全层 R3 的 `routing` 可与新指标 `native_minus_replay` 对照。旧版 `total` 和涉及 routing、total 的交叉项使用 native 分数，不能与新值直接拼接。旧 DataProto 指标还使用了更新后的权重。本次将全量概率比 `staleness_ratio` 改名为 `policy_update_ratio`，将抽样对数差 `staleness_diff` 改名为 `policy_update_log_ratio`。
+更早版本如用 `staleness_diff` 记录全量概率比，应对照 `policy_update_ratio`。旧的 `staleness_log_diff_sampled` 对应 `policy_update_log_ratio`。
 不要跨版本直接拼接同名曲线。仅凭旧均值无法还原对数差 RMS。
 
-以下表格列出 `r3_logprob/staleness_ratio` 下的全量概率比统计。
+以下表格列出 `r3_logprob/policy_update_ratio` 下的全量概率比统计。
 
 | 字段后缀 | 统计口径 |
 | --- | --- |
@@ -115,8 +144,9 @@ DP、optimizer 更新和 V1 本地步合并时，先累加计数及 `sum_i`、`s
 | `async_stale_system_diff` | $H=c-d$ | 全量中的 stale 或跨版本组 |
 | `routing` | $R=a-b$ | 抽中轨迹，同权重下改变路由的差 |
 | `parameter` | $S=b-c$ | 抽中轨迹，固定 rollout 路由后当前权重与周期起点的差 |
+| `routing_old` | $f-c$ | 抽中轨迹，同一 old 权重下实际训练打分减严格回放打分 |
 | `native_minus_replay` | 自主选专家的 log prob 减 $b$ | 全层 R3 的独立抽样对照 |
-| `staleness_diff` | $\log e$ | 全部受支持的训练路由。与 parameter 同一抽样，使用训练实际采用的 new 和 old 路由 |
+| `policy_update_log_ratio` | $\log e$ | 全部受支持的训练路由。与 parameter 同一抽样，使用训练实际采用的 new 和 old 路由 |
 | `total` | $D=a-d$ | 抽中轨迹，实际训练前向与 rollout 生成分数的总差 |
 
 V1 async 以 $v=\text{global\_steps}-1$ 为周期起点版本。若生成版本上下界均为 $v$，该行的 $c-d$ 进入 `system`，衡量同版权重下的后端差异。若 $0\leq v_{\min}<v$ 且 $v_{\min}\leq v_{\max}\leq v$，则进入 `async_stale_system_diff`，其中同时包含版本差与后端差。例如 $v=10$ 时，版本范围 $[10,10]$ 属于 fresh，$[9,9]$ 和 $[9,10]$ 都属于 stale；跨版本续写的整行有效 token 一起归组。缺失、无效或超前的版本标签会跳过这两个分组。多个 PPO epoch 复用同一批时，固定的 $c-d$ 每行只计一次，$b-d$ 则随每次实际训练前向记录。
@@ -140,6 +170,8 @@ sum_total2 ≈ sum_r2 + sum_s2 + sum_h2 + 2 × (sum_rs + sum_rh + sum_sh)
 ```
 
 版本标签只决定全量 $c-d$ 的分组。抽中轨迹即使缺少有效版本标签，只要四项差值有限，仍计入交叉统计。因此 `sum_h2` 也包含 stale 轨迹上的锚点与 rollout 差异。读图时，全量 `system/token/rms` 的分母仅覆盖 fresh 组，交叉项的分母应使用 `cross/n_tokens`。[英文说明](r3_logprob_decomposition.md)
+
+当 V1 的 `parameter_sync_step > 1` 时，每个全局步除上述汇总指标外，还会在 `r3_logprob/local_step/{k}/`（`k = 0, 1, ..., parameter_sync_step - 1`）下零额外前向地分步记录该本地批次的 `cross/*`、核心分量的 `token/rms`（`routing`、`routing_old`、`native_minus_replay`、`parameter`、`policy_update_log_ratio`、`total`、`replay_residual`、`system`、`async_stale_system_diff`），以及 `system` 和 `async_stale_system_diff` 的 `token/count`。其中 `local_step/0` 对应首次更新前的同权重基线（$\theta = \theta_0$），可直接用于区分同权重数值差与后续 `local_step/1..k` 的更新变化。
 
 ## Actor 通信与统计开销
 

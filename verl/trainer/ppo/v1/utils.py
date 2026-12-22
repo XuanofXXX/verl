@@ -20,6 +20,7 @@ import torch
 from verl.protocol import DataProto
 from verl.trainer.ppo import core_algos
 from verl.trainer.ppo.logprob_decomposition import aggregate_logprob_decomposition_metrics
+from verl.trainer.ppo.raw_rollout import RAW_ROLLOUT_COUNTS, raw_rollout_metrics
 from verl.trainer.ppo.ray_trainer import compute_advantage
 from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
 
@@ -61,7 +62,7 @@ class MetricsAggregator:
         for key, value in metrics.items():
             if isinstance(value, bool):
                 continue
-            if key == DAPO_FILTERED_REWARD_COUNTS_KEY and isinstance(value, dict):
+            if key in (DAPO_FILTERED_REWARD_COUNTS_KEY, RAW_ROLLOUT_COUNTS) and isinstance(value, dict):
                 self.dict_metrics[key].update(value)
                 continue
             if isinstance(value, int | float | np.number):
@@ -129,7 +130,9 @@ class MetricsAggregator:
         aggregated = {name: self._aggregate_single_metric(name, values) for name, values in self.metric_values.items()}
         aggregated.update(aggregate_logprob_decomposition_metrics(self.metric_values))
         for name, counter in self.dict_metrics.items():
-            if counter:
+            if name == RAW_ROLLOUT_COUNTS:
+                aggregated.update(raw_rollout_metrics(counter))
+            elif counter:
                 aggregated[name] = dict(counter)
         return self._special_metrics_aggregate(aggregated)
 

@@ -46,6 +46,10 @@ def _merge_rollout_routes(previous, current, token_count):
 
 
 class ALFWorldAgentLoop(AgentLoopBase):
+    environment_name = "alfworld"
+    system_prompt = SYSTEM_PROMPT
+    action_parser = staticmethod(parse_action)
+
     def __init__(self, *args, max_steps=50, max_action_tokens=128, max_concurrent_envs=128, **kwargs):
         super().__init__(*args, **kwargs)
         self.max_steps = int(max_steps)
@@ -56,10 +60,11 @@ class ALFWorldAgentLoop(AgentLoopBase):
             raise ValueError("ALFWorld max_concurrent_envs must be a positive integer")
         # AgentLoop instances are per trajectory; the client is shared by all
         # trajectories in this Ray worker. Bound subprocesses, not just RPCs.
-        limiter = getattr(self.server_manager, "_alfworld_env_limiter", None)
+        limiter_name = f"_{self.environment_name}_env_limiter"
+        limiter = getattr(self.server_manager, limiter_name, None)
         if limiter is None:
             limiter = (max_concurrent_envs, asyncio.Semaphore(max_concurrent_envs))
-            self.server_manager._alfworld_env_limiter = limiter
+            setattr(self.server_manager, limiter_name, limiter)
         if limiter[0] != max_concurrent_envs:
             raise ValueError("ALFWorld trajectories in one worker must share max_concurrent_envs")
         self._env_slots = limiter[1]
@@ -91,7 +96,7 @@ class ALFWorldAgentLoop(AgentLoopBase):
     async def _run_episode(self, env, call, sampling_params, priority):
         initial_observation = await call(env.reset)
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": initial_observation},
         ]
         tokens = await self.ct_build_initial_tokens(messages)
@@ -150,7 +155,7 @@ class ALFWorldAgentLoop(AgentLoopBase):
             extra_fields.update(turn_extra)
             turns += 1
             text = self.tokenizer.decode(output.token_ids, skip_special_tokens=True)
-            obs, won, done = await call(env.step, parse_action(text))
+            obs, won, done = await call(env.step, self.action_parser(text))
             messages.append({"role": "assistant", "content": text})
             if done or turns == self.max_steps or len(mask) >= budget:
                 break
@@ -176,11 +181,12 @@ class ALFWorldAgentLoop(AgentLoopBase):
             tokens, mask, logprobs = merged.token_ids, next_mask, next_logprobs
             messages = updated
 
+        reward_score, reward_extra_info = self._episode_reward(env, won, turns)
         extra_fields.update(
             {
                 "turn_scores": [],
                 "tool_rewards": [],
-                "reward_extra_info": {"acc": float(won), "steps": turns},
+                "reward_extra_info": reward_extra_info,
             }
         )
         if sc_topk:
@@ -192,8 +198,11 @@ class ALFWorldAgentLoop(AgentLoopBase):
             response_mask=mask,
             response_logprobs=logprobs,
             routed_experts=routed_experts,
-            reward_score=float(won),
+            reward_score=reward_score,
             num_turns=2 * turns,
             metrics=metrics,
             extra_fields=extra_fields,
         )
+
+    def _episode_reward(self, env, won, turns):
+        return float(won), {"acc": float(won), "steps": turns}

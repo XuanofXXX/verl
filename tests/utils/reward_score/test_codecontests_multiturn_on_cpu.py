@@ -265,6 +265,50 @@ def test_reward_never_falls_back_to_earlier_correct_code(submission):
     assert result["score"] == 0
 
 
+@pytest.mark.parametrize("data_source", ["codecontests", "livecodebench_v6"])
+@pytest.mark.parametrize("suffix", ["", "</think> no final code", "</think><think>more work\n```python\nprint(1)\n```"])
+def test_qwen_prompt_opened_thinking_cannot_submit_draft(monkeypatch, data_source, suffix):
+    def unexpected_judge(*args, **kwargs):
+        pytest.fail("A draft must not reach the execution backend")
+
+    monkeypatch.setattr("examples.codecontests.local_reward.evaluate", unexpected_judge)
+    monkeypatch.setattr("examples.codecontests.livecodebench_reward._run_judge", unexpected_judge)
+    draft = "draft\n```python\nprint(1)\n```" + suffix
+    result = compute_score(
+        data_source,
+        draft if data_source == "livecodebench_v6" else "earlier turn</think>" + draft,
+        {"inputs": [""], "outputs": ["1"]},
+        {"last_assistant_response": draft, "codecontests_tool_calls": 1},
+        require_think_close=True,
+        livecodebench_judge="unused",
+    )
+    assert result["score"] == result["acc"] == 0
+    if data_source == "codecontests":
+        assert result["failure_reason"] == "no_final_code"
+        assert result["evaluated"] == 0 and result["tool_calls"] == 1
+
+
+@pytest.mark.parametrize("thinking", [True, False])
+def test_qwen_final_submission_reaches_both_judges(monkeypatch, thinking):
+    def judge(path, code, cases):
+        assert code == "print(1)"
+        return True
+
+    monkeypatch.setattr("examples.codecontests.livecodebench_reward._run_judge", judge)
+    prefix = "draft\n```python\nprint(0)\n```\n</think>" if thinking else ""
+    text = prefix + "\n```python\nprint(1)\n```"
+    for source in ("codecontests", "livecodebench_v6"):
+        result = compute_score(
+            source,
+            text,
+            {"inputs": [""], "outputs": ["1"]},
+            {"last_assistant_response": text},
+            require_think_close=thinking,
+            livecodebench_judge="unused",
+        )
+        assert result["score"] == result["acc"] == 1
+
+
 def test_reward_requires_metadata_and_rejects_truncation():
     with pytest.raises(ValueError, match="agent_loop.yaml"):
         compute_score("codecontests", "", {})

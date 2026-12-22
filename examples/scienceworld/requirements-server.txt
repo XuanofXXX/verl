@@ -1,0 +1,3 @@
+# Keep the simulator and task-ID mapping fixed across validation runs.
+scienceworld==1.2.2
+agentenv-sciworld @ git+https://github.com/WooooDyy/AgentGym.git@3ef9235d23e68e7c2920c5422ad957dc8ced5c6c#subdirectory=agentenv-sciworld

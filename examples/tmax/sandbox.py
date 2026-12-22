@@ -45,6 +45,7 @@ class HarborSandbox:
         episode_timeout=None,
         verifier_timeout_override=None,
         diagnostic_timeout=30,
+        disk_tmpdir=False,
     ):
         # Optional dependency: installing this example must not change verl's core dependencies.
         from harbor.environments.factory import EnvironmentFactory
@@ -61,7 +62,9 @@ class HarborSandbox:
         )
         self.command_timeout, self.output_chars = int(command_timeout), int(output_chars)
         self.setup_timeout = min(float(setup_timeout), self.task.config.environment.build_timeout_sec)
-        self.verifier_timeout = min(float(verifier_timeout), self.task.config.verifier.timeout_sec)
+        self.verifier_timeout = float(self.task.config.verifier.timeout_sec)
+        if verifier_timeout is not None:
+            self.verifier_timeout = min(float(verifier_timeout), self.verifier_timeout)
         if verifier_timeout_override is not None:
             # Explicit training adaptation; leave the pinned task assets unchanged.
             self.verifier_timeout = float(verifier_timeout_override)
@@ -105,6 +108,7 @@ class HarborSandbox:
             self.environment = Me2BEnvironment(
                 **environment_args,
                 template_map=template_map,
+                disk_tmpdir=disk_tmpdir,
                 allow_adapted_environment=allow_adapted_environment,
             )
         elif backend == "docker":

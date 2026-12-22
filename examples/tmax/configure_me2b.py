@@ -67,10 +67,15 @@ def configure(args):
     target = root / "agent_loop.yaml"
     target.write_text(yaml.safe_dump(config, sort_keys=False))
     # Resolve shared paths before Ray serialization: remote actors need not inherit shell variables.
+    subset = root / "subset.json"
+    train_only = subset.exists() and json.loads(subset.read_text()).get("valid_size") == 0
     trainer = {
         "defaults": ["ppo_tmax_me2b", "_self_"],
         "hydra": {"searchpath": [f"file://{repo}/verl/trainer/config"]},
-        "data": {"train_files": str(root / "train.parquet"), "val_files": [str(root / "valid.parquet")]},
+        "data": {
+            "train_files": str(root / "train.parquet"),
+            "val_files": [] if train_only else [str(root / "valid.parquet")],
+        },
         "actor_rollout_ref": {"rollout": {"agent": {"agent_loop_config_path": str(target)}}},
     }
     if args.pool_capacity:
@@ -106,9 +111,12 @@ def preflight(path, train_batch_size=1):
     import pandas as pd
 
     path = path.resolve()
-    if not (path.parent / "trainer.yaml").is_file() or not (path.parent / "runtime_env.yaml").is_file():
+    agents = yaml.safe_load(path.read_text())
+    agentic = len(agents) == 2 and agents[1]["name"] == "terminal_bench_2"
+    root = path.parent.parent if agentic else path.parent
+    if not (path.parent / "trainer.yaml").is_file() or not (root / "runtime_env.yaml").is_file():
         raise ValueError("Run configure_me2b to generate the trainer and Ray runtime configuration")
-    config = yaml.safe_load(path.read_text())[0]["sandbox"]
+    config = agents[0]["sandbox"]
     key = Path(config["api_key_file"])
     if not key.is_file() or not key.read_text().strip():
         raise ValueError("Configure a nonempty api_key_file on the shared filesystem")
@@ -118,16 +126,23 @@ def preflight(path, train_batch_size=1):
     from examples.tmax.tasks import inspect_task
 
     train = pd.read_parquet(path.parent / "train.parquet")
-    valid = pd.read_parquet(path.parent / "valid.parquet")
-    if train.empty or valid.empty:
-        raise ValueError("Training and validation must both contain qualified tasks")
+    subset_path = root / "subset.json"
+    subset = json.loads(subset_path.read_text()) if subset_path.exists() else {}
+    train_only = agentic or subset.get("valid_size") == 0
+    valid = train.iloc[:0] if train_only else pd.read_parquet(root / "valid.parquet")
+    evaluation = f"{len(valid)} validation"
+    if agentic:
+        from examples.tmax.prepare_agentic import check_test_assets
+
+        count = check_test_assets(train, path.parent / "test.parquet", agents[1]["sandbox"])
+        evaluation = f"{count} Terminal-Bench 2 test"
+    if train.empty or (not train_only and valid.empty):
+        raise ValueError("Missing qualified tasks")
     if len(train) < train_batch_size:
         raise ValueError(f"Need at least {train_batch_size} training tasks; found {len(train)}")
     if set(r["task_sha256"] for r in train.extra_info) & set(r["task_sha256"] for r in valid.extra_info):
         raise ValueError("Training and validation tasks overlap")
-    subset_path = path.parent / "subset.json"
     if subset_path.exists():
-        subset = json.loads(subset_path.read_text())
         names = [Path(info["task_dir"]).name for info in list(train.extra_info) + list(valid.extra_info)]
         if len(names) != subset["count"] or set(names) != set(subset["tasks"]):
             raise ValueError("Training/validation data must contain exactly the fixed task subset")
@@ -168,7 +183,7 @@ def preflight(path, train_batch_size=1):
             "PYTHONPATH": f"{config['repo_dir']}:{config['repo_dir']}/benchmark",
         },
     )
-    print(f"Preflight passed: {len(train)} train, {len(valid)} validation tasks; pinned Harbor subprocess available")
+    print(f"Preflight passed: {len(train)} train, {evaluation} tasks; pinned Harbor subprocess available")
 
 
 if __name__ == "__main__":

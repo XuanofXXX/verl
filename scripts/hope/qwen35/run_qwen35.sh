@@ -27,14 +27,28 @@ export FLA_CONFIG_DIR="${VERL_DIR}/scripts/hope/runtime_cache/fla_configs/a100"
 DATA=${DATA:-math}
 export DATA=${DATA,,}
 scenario_args=()
+if [[ $DATA == code || ( $DATA == math && ${BYPASS_MODE:-false} == true ) ]]; then
+    # Only grade format on correct submissions, so all-wrong groups have zero reward variance.
+    export THINK_FORMAT_PENALTY=${THINK_FORMAT_PENALTY:-0.1}
+    scenario_args+=("+reward.reward_kwargs.think_format_correct_only=${THINK_FORMAT_CORRECT_ONLY:-true}")
+else
+    export THINK_FORMAT_PENALTY=${THINK_FORMAT_PENALTY:-1.0}
+fi
 
 case "$DATA" in
     math)
+        export MAX_RESPONSE_LENGTH=$((32 * 1024))
         math_dir=${MATH_DATA_DIR:-"$VERL_DIR/data/math"}
         export TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"$VERL_DIR/data/dapo_math_ranked_20261205/train.parquet"}
         export TEST_DATA_PATH=${TEST_DATA_PATH-"$math_dir/aime24.parquet,$math_dir/aime25.parquet,$math_dir/aime26.parquet"}
-        # Keep the ranked easy-to-hard order and use verl's built-in math scorer by default.
-        export DATA_SHUFFLE=${DATA_SHUFFLE:-false}
+        # Match Code's binary task reward and only grade the final answer after thinking.
+        if [[ -z ${CUSTOM_REWARD_FUNCTION_PATH:-} ]]; then
+            export CUSTOM_REWARD_FUNCTION_PATH="$VERL_DIR/scripts/hope/qwen35/math_reward.py"
+            scenario_args+=(
+                '++reward.custom_reward_function.reward_kwargs.require_think_close=${data.apply_chat_template_kwargs.enable_thinking}'
+            )
+        fi
+        export DATA_SHUFFLE=${DATA_SHUFFLE:-true}
         export VAL_ROLLOUT_N=${VAL_ROLLOUT_N:-8}
         export VALIDATION_PASS_AT_KS=${VALIDATION_PASS_AT_KS:-[1,2,3,4,8]}
         export OVERLAP_VALIDATION=${OVERLAP_VALIDATION:-true}
@@ -59,7 +73,7 @@ case "$DATA" in
             )
         fi
         eval_dir=${CODE_EVAL_DIR:-"$VERL_DIR/data/codecontests_livecodebench_v6"}
-        export TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"$VERL_DIR/data/codecontests_ranked_psx27o1xrw45n801/train.parquet"}
+        export TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"$VERL_DIR/data/codecontests_ranked_psx27o1xrw45n801_quarantine_8568/train.parquet"}
         export TEST_DATA_PATH=${TEST_DATA_PATH-"$eval_dir/livecodebench_v6.parquet"}
         export CUSTOM_REWARD_FUNCTION_PATH=${CUSTOM_REWARD_FUNCTION_PATH:-"$VERL_DIR/examples/codecontests/livecodebench_reward.py"}
         export CODECONTESTS_TESTLIB=${CODECONTESTS_TESTLIB:-"$VERL_DIR/data/codecontestsplus_runtime/testlib.h"}
@@ -80,22 +94,23 @@ case "$DATA" in
         scenario_args+=(
             "++reward.custom_reward_function.reward_kwargs.livecodebench_judge='${eval_dir}/testing_util.py'"
             "++reward.worker_env_vars.CODECONTESTS_TESTLIB='${CODECONTESTS_TESTLIB}'"
+            '++reward.custom_reward_function.reward_kwargs.require_think_close=${data.apply_chat_template_kwargs.enable_thinking}'
             "reward.num_workers=12"
         )
         ;;
     agentic)
         export TMAX_DATA_DIR=${TMAX_DATA_DIR:-"$VERL_DIR/data/tmax_me2b/pool4000"}
-        if [[ ! -f "$TMAX_DATA_DIR/trainer.yaml" ]]; then
-            echo "Missing TMax configuration: $TMAX_DATA_DIR/trainer.yaml" >&2
-            echo "Prepare the default dataset with bash scripts/hope/qwen35/prepare_tmax_pool4000.sh or set TMAX_DATA_DIR to a prepared dataset." >&2
+        agentic_dir="$TMAX_DATA_DIR/agentic"
+        if [[ ! -f "$agentic_dir/trainer.yaml" || ! -f "$agentic_dir/test.parquet" ]]; then
+            echo "Prepare the qualified pool with .venv/bin/python -m examples.tmax.prepare_agentic --pool '$TMAX_DATA_DIR'" >&2
             exit 1
         fi
-        export TMAX_AGENT_CONFIG="$TMAX_DATA_DIR/agent_loop.yaml"
-        export VERL_CONFIG_PATH="$TMAX_DATA_DIR" VERL_CONFIG_NAME=trainer.yaml
+        export TMAX_AGENT_CONFIG="$agentic_dir/agent_loop.yaml"
+        export VERL_CONFIG_PATH="$agentic_dir" VERL_CONFIG_NAME=trainer.yaml
         export RUNTIME_ENV="$TMAX_DATA_DIR/runtime_env.yaml"
         export PYTHONPATH="$VERL_DIR:$VERL_DIR/benchmark${PYTHONPATH:+:$PYTHONPATH}"
-        export TRAIN_DATA_PATH=${TRAIN_DATA_PATH:-"$TMAX_DATA_DIR/train.parquet"}
-        export TEST_DATA_PATH=${TEST_DATA_PATH-"$TMAX_DATA_DIR/valid.parquet"}
+        export TRAIN_DATA_PATH="$agentic_dir/train.parquet"
+        export TEST_DATA_PATH="$agentic_dir/test.parquet"
         # The TMax agent returns the terminal task verifier's score.
         export CUSTOM_REWARD_FUNCTION_PATH="" ENABLE_THINKING=${ENABLE_THINKING:-false}
         export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-8192} MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-40960}
@@ -143,6 +158,7 @@ export HIDDEN_STATE_METRICS_INCLUDE=${HIDDEN_STATE_METRICS_INCLUDE:-'["*.mlp"]'}
 if [[ $ROUTING_REPLAY_MODE == R3 ]]; then
     export LOGPROB_DECOMPOSITION_INTERVAL=${LOGPROB_DECOMPOSITION_INTERVAL-1}
     export VERL_R3_PROFILE=${VERL_R3_PROFILE:-0}
+    scenario_args+=("trainer.v1.r3_balance_sampled_rows=${R3_BALANCE_SAMPLED_ROWS:-true}")
     export PRECOMPUTE_OLD_LOG_PROBS=${PRECOMPUTE_OLD_LOG_PROBS:-true}
 fi
 
@@ -159,13 +175,14 @@ export MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
 export MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-16384}
 export ROLLOUT_N=${ROLLOUT_N:-16}
 export FILTER_GROUPS_ENABLE=${FILTER_GROUPS_ENABLE:-true}
+export FILTER_GROUPS_METRIC=${FILTER_GROUPS_METRIC:-reward}
 export NUM_WARMUP_BATCHES=${NUM_WARMUP_BATCHES:-2}
 export ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.9}
 export ROLLOUT_TP=${ROLLOUT_TP:-2}
 export ROLLOUT_DP=${ROLLOUT_DP:-4}
 export ROLLOUT_EP=${ROLLOUT_EP:-8}
 export ROLLOUT_SCHEDULING_POLICY=priority
-
+    
 
 ########## Training ##########
 export TRAINER_MODE=${TRAINER_MODE:-separate_async}

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 export PYTHONPATH="$PWD:$PWD/benchmark${PYTHONPATH:+:$PYTHONPATH}"
-output=data/tmax_me2b/pool4000
+output=${TMAX_DATA_DIR:-data/tmax_me2b/pool4000}
 candidates=()
 if [[ -f "$output/candidates.json" ]]; then
     candidates=(--candidates-file "$output/candidates.json")
@@ -13,7 +13,7 @@ fi
 # retired by the pool. ME2B may reuse their build layers during rollout.
 exec .venv-harbor/bin/python -m harbor_me2b.prepare_training \
     --output "$output" "${candidates[@]}" \
-    --count 4000 --valid-size 400 --max-candidates 8000 \
+    --count 4000 --valid-size 0 --terminal-bench --max-candidates 8000 \
     --pool-capacity 64 --workers 2 \
     --max-concurrent 50 --max-turns 100 \
     "$@"

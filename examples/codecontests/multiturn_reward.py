@@ -16,15 +16,18 @@
 import re
 
 from examples.codecontests.local_reward import compute_score as score_submission
+from examples.codecontests.local_scoring import final_answer
 
 
-def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kwargs):
-    if data_source == "livecodebench_v6":
+def compute_score(data_source, solution_str, ground_truth, extra_info=None, *, require_think_close=False, **kwargs):
+    extra_info = extra_info or {}
+    if data_source == "livecodebench_v6" and "last_assistant_response" not in extra_info:
         from examples.codecontests.livecodebench_reward import compute_score as score_validation
 
-        return score_validation(data_source, solution_str, ground_truth, extra_info, **kwargs)
+        return score_validation(
+            data_source, solution_str, ground_truth, extra_info, require_think_close=require_think_close, **kwargs
+        )
 
-    extra_info = extra_info or {}
     if "last_assistant_response" not in extra_info:
         raise ValueError(
             "Multi-turn scoring requires last_assistant_response from examples/codecontests/agent_loop.yaml"
@@ -37,15 +40,17 @@ def compute_score(data_source, solution_str, ground_truth, extra_info=None, **kw
     # including when max_assistant_turns prevents it from being executed.
     if extra_info.get("last_assistant_response_truncated") or "<tool_call>" in submission:
         submission = ""
-    # Exclude reasoning code examples; a truncated reasoning block is not a submission.
-    if "</think>" in submission:
-        submission = submission.rsplit("</think>", 1)[1]
-    elif "<think>" in submission:
-        submission = ""
+    submission = final_answer(submission, require_think_close=require_think_close)
     # If the last block is incomplete, do not fall back to an earlier complete block.
     starts = list(re.finditer(r"```python\s*\n", submission, flags=re.IGNORECASE))
     submission = submission[starts[-1].start() :] if starts else ""
-    result = score_submission(data_source, submission, ground_truth, extra_info=extra_info, **kwargs)
+    if data_source == "livecodebench_v6":
+        from examples.codecontests.livecodebench_reward import compute_score as score_validation
+
+        # The final turn has already passed the thinking delimiter check above.
+        result = score_validation(data_source, submission, ground_truth, extra_info, **kwargs)
+    else:
+        result = score_submission(data_source, submission, ground_truth, extra_info=extra_info, **kwargs)
     for key in ("tool_calls", "queue_seconds", "execution_seconds"):
         result[f"tool_{key}" if key != "tool_calls" else key] = extra_info.get(f"codecontests_{key}", 0)
     return result

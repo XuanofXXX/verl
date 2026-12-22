@@ -57,6 +57,7 @@ from verl.trainer.ppo.checkpoint_callback import build_checkpoint_callback
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.logprob_decomposition import (
     balance_sampled_rows,
+    extract_local_step_logprob_metrics,
     logprob_decomposition_enabled,
     sample_decomposition_sessions,
     token_flip_config,
@@ -202,6 +203,7 @@ class PPOTrainer(ABC):
             sync_refill_failed_groups = bool(sampler_config.get("sync_refill_failed_groups", False))
             replay_buffer_kwargs.update(
                 filter_groups_metric=filter_groups_metric,
+                track_raw_rollouts=filter_groups_metric is not None,
                 max_filtered_prompts_per_step=max_filtered_prompts_per_step,
                 sync_refill_failed_groups=sync_refill_failed_groups,
             )
@@ -680,6 +682,7 @@ class PPOTrainer(ABC):
             # Old log probs and routing fields live in TransferQueue. Only retain batch metadata here.
             local_batches = list(local_batches)
         drift_sessions = []
+        local_step_r3_metrics: dict[str, float] = {}
         for trigger_idx, (batch, iter_metrics) in enumerate(local_batches):
             self.local_trigger_step = trigger_idx
             batch = self._update_local_batch(batch, iter_metrics, timing_raw)
@@ -691,6 +694,8 @@ class PPOTrainer(ABC):
                         suffix = key.removeprefix("r3_logprob/")
                         metrics[f"adv_staleness/local_step/{trigger_idx}/{suffix}"] = value
             metrics_aggregator.add_step_metrics(iter_metrics, sample_count=sample_count)
+            if self.parameter_sync_step > 1:
+                local_step_r3_metrics.update(extract_local_step_logprob_metrics(iter_metrics, trigger_idx))
             combined_keys.extend(batch.keys)
             combined_tags.extend(batch.tags)
             combined_partition_id = batch.partition_id
@@ -698,6 +703,7 @@ class PPOTrainer(ABC):
         metrics.update(metrics_aggregator.get_aggregated_metrics())
         if drift_sessions:
             metrics.update(summarize_sessions(drift_sessions, self.config.actor_rollout_ref.rollout.n))
+        metrics.update(local_step_r3_metrics)
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
 
     def _prepare_local_batch(
@@ -1436,13 +1442,27 @@ class PPOTrainer(ABC):
                 step=eval_step,
             )
 
-        return self._val_metrics_update(
+        metrics = self._val_metrics_update(
             data_sources,
             sample_uids,
             reward_extra_infos_dict,
             sample_turns,
             expected_acc_counts=expected_acc_counts,
         )
+
+        if any(source == "terminal_bench_2" for source, _ in expected_acc_counts):
+            from examples.tmax.validation import terminal_metrics
+
+            metrics.update(
+                terminal_metrics(
+                    self.config.tmax.sandbox.log_dir,
+                    eval_step,
+                    expected_acc_counts,
+                    data_sources,
+                    reward_extra_infos_dict,
+                )
+            )
+        return metrics
 
     def _maybe_log_val_generations(self, inputs, outputs, scores, step):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""

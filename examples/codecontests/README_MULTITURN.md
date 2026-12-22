@@ -60,8 +60,35 @@ export VERL_DIR="$PWD"
 - 正确率使用完整 ground truth，全部测试通过才得 1，首次失败后停止。
 - 记录工具调用数、排队与执行耗时；执行基础设施故障向上传播，不伪装成错误答案。
 
+Qwen3.5 的 `scripts/hope/qwen35/run_qwen35.sh` 会让 `require_think_close` 跟随
+`data.apply_chat_template_kwargs.enable_thinking`。开启思考时，起始标记可以在 prompt 里。
+CodeContests 训练和 LiveCodeBench 验证只判最后一个 `</think>` 后的代码，缺少结束标记时跳过判题。
+训练中的格式扣分仍在基础分上另计。关闭思考时可以直接提交代码。
+
 通用 ToolAgentLoop 新选项 `emit_last_assistant_response` 默认关闭，仅在该示例配置中
 开启。reward manager 需要把 agent 的 extra fields 传给奖励函数；本示例沿用默认 naive manager。
+
+## Qwen3.5 排名集的临时隔离
+
+默认训练集从 `codecontests_ranked_psx27o1xrw45n801` 派生，排除 checker 反复超时的
+`extra_info.index=8568`，保留其余 6538 题的顺序和内容。原始数据、公开样例库和验证集保持不变。
+其他 checkout 如只有原始排名集，可在仓库根目录使用以下命令生成训练文件。
+
+```bash
+.venv/bin/python - <<'PY'
+from pathlib import Path
+import pyarrow.parquet as pq
+
+source = Path("data/codecontests_ranked_psx27o1xrw45n801")
+target = source.with_name(source.name + "_quarantine_8568")
+data = pq.read_table(source / "train.parquet")
+keep = [str(row["index"]) != "8568" for row in data["extra_info"].to_pylist()]
+assert len(data) == 6539 and sum(keep) == 6538
+target.mkdir(exist_ok=True)
+with (target / "train.parquet").open("xb") as out:
+    pq.write_table(data.filter(keep), out, compression="zstd")
+PY
+```
 
 ## 本地测试
 

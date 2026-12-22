@@ -43,7 +43,7 @@ ROUTING_REPLAY_LOCK_OLD=true ROUTING_REPLAY_MARGIN=0.05 \
 | 正常 R2.5 训练路径 | $u$，正常 old log prob | $a$，训练前向 |
 | 纯 rollout 路由 | $c$，额外只读前向 | $b$，额外只读前向 |
 
-两次对照直接回放 rollout 专家 ID，跳过 margin 和 old 锁定。令 $d$ 为 rollout 原始 log prob，则 $a-d=(a-b)+(b-c)+(c-d)$。其中 `routing` 衡量 R2.5 相对严格 R3 还剩多少路由差异，`parameter` 固定 rollout 路由，`staleness_diff` 取实际训练路径的 $a-u$。全量概率比见 `staleness_ratio`。TIS 和 IcePop 默认脚本配置满足 `token_flip/` 的统计条件，翻转方向为 R2.5 → 严格 R3。对照分数不进入 loss。
+两次对照直接回放 rollout 专家 ID，跳过 margin 和 old 锁定。令 $d$ 为 rollout 原始 log prob，则 $a-d=(a-b)+(b-c)+(c-d)$。其中 `routing` 衡量 R2.5 相对严格 R3 还剩多少路由差异，`parameter` 固定 rollout 路由，`routing_old` 取 $u-c$。实际训练路径的 `policy_update_log_ratio` 为 $a-u=(a-b)+(b-c)-(u-c)$。全量概率比见 `policy_update_ratio`。TIS 和 IcePop 默认脚本配置满足 `token_flip/` 的统计条件，翻转方向为 R2.5 → 严格 R3。对照分数不进入 loss。
 
 | `LOGPROB_DECOMPOSITION_INTERVAL` | 前向开销 |
 | --- | --- |

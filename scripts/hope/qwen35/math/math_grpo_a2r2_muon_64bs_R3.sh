@@ -5,22 +5,24 @@ set -euo pipefail
 export VERL_DIR=${VERL_DIR:-/mnt/dolphinfs/hdd_pool/docker/user/hadoop-peisongpa-llm-dolphin/hadoop-peisongpa-llm-dolphin/xiachunxuan/code/verl}
 export ACTOR_NNODES=2 ROLLOUT_NNODES=2
 export TRAINER_MODE=${TRAINER_MODE:-separate_async}
-export RUN_PREFIX=math_grpo_muon_64bs
+export RUN_PREFIX=math_grpo_muon_64bs_warmup8
 export ROUTING_REPLAY_MODE=R3
 
 export DATA=math
-export NUM_WARMUP_BATCHES=2
+export NUM_WARMUP_BATCHES=10
 export ROLLOUT_MAX_NUM_SEQS=256
-# export SOFT_OVERLONG_PUNISHMENT=true
-export FILTER_GROUPS_METRIC=reward
 export FILTER_GROUPS_ENABLE=true
-export MAX_RESPONSE_LENGTH=$((20 * 1024))
+# Allow up to 32 uniform-reward groups to be replaced per 16-prompt step.
+export FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP=${FILTER_GROUPS_MAX_FILTERED_PROMPTS_PER_STEP:-32}
+export MAX_RESPONSE_LENGTH=$((32 * 1024))
 
-export PPO_MINI_BATCH_SIZE=16
-export PARAMETER_SYNC_STEP=4
+export PPO_MINI_BATCH_SIZE=8
+export PARAMETER_SYNC_STEP=2
 # Keep explicit shared budgets (including auto) and the existing log-prob budget.
-export ACTOR_UPDATE_MAX_TOKEN_LEN_PER_GPU=12288
 export LOGPROB_DECOMPOSITION_INTERVAL=1
+# Keep old and new on the same DP shards. Set true to rebalance the native probe.
+export R3_BALANCE_SAMPLED_ROWS=${R3_BALANCE_SAMPLED_ROWS:-false}
+export ACTOR_CP=4
 
 # Both experiments measure route drift, including the non-replay baseline.
 

@@ -4,3 +4,11 @@
   max_action_tokens: 128
   # Per Ray worker, shared across all trajectories and prompt refills.
   max_concurrent_envs: 128
+
+- name: scienceworld
+  _target_: examples.scienceworld.agent_loop.ScienceWorldAgentLoop
+  max_steps: 100
+  max_action_tokens: 128
+  # Each remote environment owns a JVM. Bound lifetimes per rollout worker.
+  max_concurrent_envs: 2
+  request_timeout: 120

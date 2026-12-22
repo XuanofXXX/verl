@@ -12,19 +12,21 @@ export ROUTING_REPLAY_MODE=R3
 # Each 100-vCPU node also runs training or rollout. Leave headroom for those workers.
 export CODECONTESTS_LOCAL_CONCURRENCY=${CODECONTESTS_LOCAL_CONCURRENCY:-48}
 
-# 16 prompts per mini-batch, four updates per weight sync.
-export PPO_MINI_BATCH_SIZE=16 
-export PARAMETER_SYNC_STEP=4
-export NUM_WARMUP_BATCHES=2
+# 8 prompts per mini-batch, two updates per weight sync.
+export PPO_MINI_BATCH_SIZE=8
+export PARAMETER_SYNC_STEP=2
+export NUM_WARMUP_BATCHES=${NUM_WARMUP_BATCHES:-10}
 export ROLLOUT_MAX_NUM_SEQS=256
 export FILTER_GROUPS_ENABLE=true 
-export FILTER_GROUPS_METRIC=reward
+
+export PRECOMPUTE_OLD_LOG_PROBS=false
+export LOGPROB_DECOMPOSITION_INTERVAL=1
+# Keep old and new on the same DP shards. Set true to rebalance the native probe.
+export R3_BALANCE_SAMPLED_ROWS=${R3_BALANCE_SAMPLED_ROWS:-false}
 
 # Apply the reference run's soft overlength penalty on top of the code judge.
 # export SOFT_OVERLONG_PUNISHMENT=true
 export MAX_RESPONSE_LENGTH=$((40 * 1024))
-export PPO_MAX_TOKEN_LEN_PER_GPU=14336
-export LOG_PROB_MAX_TOKEN_LEN_PER_GPU=16384
 export ACTOR_CP=4
 
 export ACTOR_OPTIMIZER=muon USE_LAYER_WISE_DISTRIBUTED_OPTIMIZER=true

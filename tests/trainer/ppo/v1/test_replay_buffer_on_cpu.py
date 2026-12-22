@@ -63,6 +63,7 @@ def _make_rb(
     max_inflight_gen_batches: int = 1,
     sync_refill_failed_groups: bool = False,
     max_filtered_prompts_per_step: int = 0,
+    track_raw_rollouts: bool = False,
 ) -> ReplayBuffer:
     """Construct a ReplayBuffer with defaults that keep generic samples on-policy."""
     replay_buffer_cls = ReplayBuffer if trainer_mode == "sync" else ReplayBufferAsync
@@ -80,6 +81,7 @@ def _make_rb(
         max_inflight_gen_batches=max_inflight_gen_batches,
         sync_refill_failed_groups=sync_refill_failed_groups,
         max_filtered_prompts_per_step=max_filtered_prompts_per_step,
+        track_raw_rollouts=track_raw_rollouts,
     )
 
 
@@ -1491,3 +1493,44 @@ def test_math_curriculum_sees_evicted_and_post_cap_groups(tq_init, partition_id)
     for category in loader.keep:
         assert metrics["training/curriculum/observed_" + category] == 1
     assert metrics["training/curriculum/variable_reward_fraction"] == 0.5
+
+
+@pytest.mark.parametrize("mode,metric", [("sync", "acc"), ("separate_async", "reward")])
+def test_raw_rollout_metrics_before_filtering(tq_init, partition_id, mode, metric):
+    from verl.trainer.ppo.raw_rollout import RAW_ROLLOUT_COUNTS
+    from verl.trainer.ppo.v1.utils import MetricsAggregator
+
+    rb = _make_rb(
+        trainer_mode=mode,
+        filter_groups_metric=metric,
+        track_raw_rollouts=True,
+        max_filtered_prompts_per_step=1,
+        sync_refill_failed_groups=True,
+        refill_fn=lambda n: None,
+    )
+    specs = [
+        PromptSpec(_uid(), "finished", 2, rewards=acc, canonical_rewards=reward)
+        for acc, reward in [([1, 1], [0.5, 0.5]), ([0, 0], [0, 0]), ([1, 0], [1, -0.5])]
+    ]
+    specs.append(PromptSpec(_uid(), "failure", 0))
+    try:
+        _produce(partition_id, specs).join_and_check()
+        agg = MetricsAggregator()
+        if mode == "separate_async":
+            for _ in range(2):
+                rb.get_sampleable_count(1, partition_id)
+            _, wait = rb.wait_for_sampleable(1, partition_id, 2)
+            agg.add_step_metrics(wait)
+        for _ in range(2 if mode == "separate_async" else 1):
+            _, metrics = rb.sample(1, partition_id, 1)
+            agg.add_step_metrics(metrics, sample_count=2)
+        out = agg.get_aggregated_metrics()
+        assert RAW_ROLLOUT_COUNTS not in out
+        assert out["rollout_raw/prompt_count"] == 3
+        assert out["rollout_raw/valid_group_ratio"] == 0.75
+        assert out["rollout_raw/score/mean"] == 0.25
+        assert out["rollout_raw/pass@2"] == 2 / 3
+        for kind in ("all_correct", "all_incorrect", "mixed"):
+            assert out[f"rollout_raw/prompt_{kind}_ratio"] == 1 / 3
+    finally:
+        _clear_partition(partition_id)
